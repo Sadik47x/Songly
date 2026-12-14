@@ -149,11 +149,21 @@ class SyncClockTracker(private val maxSamples: Int = 6) {
     var bestRttMs: Long = 0L
         private set
 
+    @Volatile
+    var sampleCount: Int = 0
+        private set
+
     fun recordSample(clientSentMs: Long, serverNowMs: Long, clientRecvMs: Long): Long {
         val rtt = (clientRecvMs - clientSentMs).coerceIn(0L, 5_000L)
         val midpoint = serverNowMs + rtt / 2L
         val sampleOffset = midpoint - clientRecvMs
         synchronized(lock) {
+            while (samples.isNotEmpty() && (clientRecvMs - samples.first().recordedAtMs) > 45_000L) {
+                samples.removeFirst()
+            }
+            if (samples.isNotEmpty() && rtt > 2_500L) {
+                return bestOffsetMs
+            }
             samples.addLast(Sample(rttMs = rtt, offsetMs = sampleOffset, recordedAtMs = clientRecvMs))
             while (samples.size > maxSamples) {
                 samples.removeFirst()
@@ -163,6 +173,7 @@ class SyncClockTracker(private val maxSamples: Int = 6) {
                 bestOffsetMs = minSample.offsetMs
                 bestRttMs = minSample.rttMs
             }
+            sampleCount = samples.size
             return bestOffsetMs
         }
     }
@@ -172,17 +183,21 @@ class SyncClockTracker(private val maxSamples: Int = 6) {
             samples.clear()
             bestOffsetMs = 0L
             bestRttMs = 0L
+            sampleCount = 0
         }
     }
 }
 
 /**
- * Pure NTP-style clock-offset & distance-compensated playback drift calculator for Listen Together.
+ * Clock-offset and distance-compensated drift calculator using deadband hysteresis so wireless
+ * playback never stutters or toggles Sonic resampling speed on tiny AudioTrack jitter.
  */
 object SyncDriftCalculator {
 
-    const val DRIFT_TOLERANCE_MS = 450L
-    const val MICRO_SYNC_DEADBAND_MS = 40L
+    const val DRIFT_TOLERANCE_MS = 750L
+    const val MICRO_SYNC_DEADBAND_MS = 95L
+    const val ELASTIC_ENGAGE_THRESHOLD_MS = 105L
+    const val ELASTIC_RELEASE_THRESHOLD_MS = 45L
 
     fun evaluate(
         remotePositionMs: Long,
@@ -190,7 +205,8 @@ object SyncDriftCalculator {
         remoteServerTimestampMs: Long,
         estimatedServerOffsetMs: Long,
         localNowMs: Long,
-        localPositionMs: Long
+        localPositionMs: Long,
+        currentPlaybackSpeed: Float = 1.0f
     ): DriftDecision {
         val elapsedSinceServerMs = if (remoteIsPlaying && remoteServerTimestampMs > 0L) {
             val serverNowEstimate = localNowMs + estimatedServerOffsetMs
@@ -202,12 +218,15 @@ object SyncDriftCalculator {
         val signedDrift = expectedPos - localPositionMs
         val absDrift = abs(signedDrift)
         val shouldSeek = absDrift > DRIFT_TOLERANCE_MS
+        val alreadyElastic = abs(currentPlaybackSpeed - 1.0f) >= 0.005f
         val speed = when {
-            !remoteIsPlaying || shouldSeek || absDrift <= MICRO_SYNC_DEADBAND_MS -> 1.0f
-            signedDrift > 180L -> 1.045f
-            signedDrift > 0L -> 1.025f
-            signedDrift < -180L -> 0.955f
-            else -> 0.975f
+            !remoteIsPlaying || shouldSeek -> 1.0f
+            alreadyElastic && absDrift <= ELASTIC_RELEASE_THRESHOLD_MS -> 1.0f
+            !alreadyElastic && absDrift <= ELASTIC_ENGAGE_THRESHOLD_MS -> 1.0f
+            signedDrift > 350L -> 1.035f
+            signedDrift > 0L -> 1.018f
+            signedDrift < -350L -> 0.965f
+            else -> 0.982f
         }
         return DriftDecision(
             targetPositionMs = expectedPos,

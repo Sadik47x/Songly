@@ -1,14 +1,17 @@
 package com.songly.music.ui.screens
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.ActivityCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -82,6 +85,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.songly.music.core.model.PlaybackUiState
 import com.songly.music.core.ui.components.ArtworkCover
 import com.songly.music.core.ui.glass.songlyGlass
@@ -138,6 +144,7 @@ fun SocialSyncScreen(
     var pinInput by remember { mutableStateOf("") }
     var chatDraft by remember { mutableStateOf("") }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
     var hasNotificationPermission by remember {
         mutableStateOf(
             Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
@@ -145,16 +152,57 @@ fun SocialSyncScreen(
                 PackageManager.PERMISSION_GRANTED
         )
     }
+    var hasRequestedNotifOnce by remember { mutableStateOf(false) }
+
+    fun openAppNotificationSettings() {
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasNotificationPermission = granted
-        if (granted) onSetNotificationsEnabled(true)
+        if (granted) {
+            onSetNotificationsEnabled(true)
+        } else if (hasRequestedNotifOnce && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val activity = context as? Activity
+            val canShowRationale = activity != null && ActivityCompat.shouldShowRequestPermissionRationale(
+                activity,
+                Manifest.permission.POST_NOTIFICATIONS
+            )
+            if (!canShowRationale) {
+                openAppNotificationSettings()
+            }
+        }
+        hasRequestedNotifOnce = true
     }
 
-    DisposableEffect(Unit) {
+    fun requestOrOpenNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            onSetNotificationsEnabled(true)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
         onSetSocialUiOpen(true)
-        onDispose { onSetSocialUiOpen(false) }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasNotificationPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+                    PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            onSetSocialUiOpen(false)
+        }
     }
 
     fun copyPin() {
@@ -387,7 +435,8 @@ fun SocialSyncScreen(
                         ) {
                             val badge = when {
                                 syncState.role == SyncRole.HOST && syncState.isConnected -> "Online Live"
-                                syncState.isConnected -> "Online · ${syncState.estimatedDriftMs}ms"
+                                syncState.isConnected && syncState.networkRttMs > 0L -> "Ping ${syncState.networkRttMs}ms · Synced"
+                                syncState.isConnected -> "Synced"
                                 else -> "Connecting"
                             }
                             Text(
@@ -773,7 +822,7 @@ fun SocialSyncScreen(
                             if (wantEnable && !hasNotificationPermission &&
                                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                             ) {
-                                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                requestOrOpenNotificationPermission()
                             } else {
                                 onSetNotificationsEnabled(wantEnable)
                             }
@@ -782,7 +831,7 @@ fun SocialSyncScreen(
                 }
                 if (!hasNotificationPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     FilledTonalButton(
-                        onClick = { notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
+                        onClick = ::requestOrOpenNotificationPermission,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Allow Notifications Permission")

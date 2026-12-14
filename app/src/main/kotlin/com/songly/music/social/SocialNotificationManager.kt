@@ -12,7 +12,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.songly.music.MainActivity
-import com.songly.music.R
+import com.songly.music.playback.R as PlaybackR
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -67,12 +67,21 @@ class SocialNotificationManager @Inject constructor(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val acceptIntent = PendingIntent.getActivity(
+        val acceptIntent = PendingIntent.getBroadcast(
             context,
             notifId + 1,
-            Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra(EXTRA_SOCIAL_ACTION, ACTION_ACCEPT_FRIEND)
+            Intent(context, SocialNotificationActionReceiver::class.java).apply {
+                action = ACTION_BROADCAST_ACCEPT_FRIEND
+                putExtra(EXTRA_FRIEND_HANDLE, request.fromHandle)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val declineIntent = PendingIntent.getBroadcast(
+            context,
+            notifId + 2,
+            Intent(context, SocialNotificationActionReceiver::class.java).apply {
+                action = ACTION_BROADCAST_DECLINE_FRIEND
                 putExtra(EXTRA_FRIEND_HANDLE, request.fromHandle)
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -83,14 +92,15 @@ class SocialNotificationManager @Inject constructor(
             .joinToString(" · ")
 
         val notif = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setSmallIcon(PlaybackR.drawable.ic_songly_notification)
             .setColor(0xFF9333EA.toInt())
             .setContentTitle("New Friend Request")
             .setContentText("$who wants to add you on Songly")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(openIntent)
-            .addAction(0, "Accept Friend", acceptIntent)
+            .addAction(0, "Accept", acceptIntent)
+            .addAction(0, "Decline", declineIntent)
             .build()
 
         runCatching { manager.notify(notifId, notif) }
@@ -110,7 +120,7 @@ class SocialNotificationManager @Inject constructor(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val notif = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setSmallIcon(PlaybackR.drawable.ic_songly_notification)
             .setColor(0xFF9333EA.toInt())
             .setContentTitle("Friend Connected")
             .setContentText("$displayName (@$handle) is now your friend on Songly")
@@ -126,13 +136,34 @@ class SocialNotificationManager @Inject constructor(
         ensureChannel()
         val notifId = partyInviteNotifId(invite.hostHandle)
 
-        val joinIntent = PendingIntent.getActivity(
+        val openIntent = PendingIntent.getActivity(
             context,
             notifId,
             Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_SOCIAL_ACTION, ACTION_OPEN_SOCIAL)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val joinIntent = PendingIntent.getActivity(
+            context,
+            notifId + 1,
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra(EXTRA_SOCIAL_ACTION, ACTION_JOIN_PARTY)
                 putExtra(EXTRA_PARTY_PIN, invite.pin)
+                putExtra(EXTRA_INVITE_ID, invite.inviteId)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val dismissIntent = PendingIntent.getBroadcast(
+            context,
+            notifId + 2,
+            Intent(context, SocialNotificationActionReceiver::class.java).apply {
+                action = ACTION_BROADCAST_DISMISS_INVITE
+                putExtra(EXTRA_FRIEND_HANDLE, invite.hostHandle)
                 putExtra(EXTRA_INVITE_ID, invite.inviteId)
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -145,14 +176,15 @@ class SocialNotificationManager @Inject constructor(
         }
 
         val notif = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setSmallIcon(PlaybackR.drawable.ic_songly_notification)
             .setColor(0xFF9333EA.toInt())
             .setContentTitle("Party Invite from @${invite.hostHandle}")
             .setContentText(body)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
-            .setContentIntent(joinIntent)
+            .setContentIntent(openIntent)
             .addAction(0, "Join Party", joinIntent)
+            .addAction(0, "Dismiss", dismissIntent)
             .build()
 
         runCatching { manager.notify(notifId, notif) }
@@ -202,7 +234,7 @@ class SocialNotificationManager @Inject constructor(
         )
 
         val notif = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setSmallIcon(PlaybackR.drawable.ic_songly_notification)
             .setColor(0xFF9333EA.toInt())
             .setContentTitle("Party Entry Request")
             .setContentText("$guestName wants to join Party PIN $pin")
@@ -220,14 +252,23 @@ class SocialNotificationManager @Inject constructor(
         manager.cancel(entryNotifId(senderId))
     }
 
+    fun cancelAllNotifications() {
+        val sys = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        runCatching {
+            sys.activeNotifications
+                .filter { it.id in 40_000..75_000 }
+                .forEach { sys.cancel(it.tag, it.id) }
+        }
+    }
+
     private fun entryNotifId(senderId: String): Int =
-        61_000 + (abs(senderId.hashCode()) % 9_000)
+        61_000 + (abs(senderId.hashCode()) % 3_000) * 4
 
     private fun friendReqNotifId(handle: String): Int =
-        41_000 + (abs(handle.hashCode()) % 9_000)
+        41_000 + (abs(handle.hashCode()) % 3_000) * 4
 
     private fun partyInviteNotifId(hostHandle: String): Int =
-        51_000 + (abs(hostHandle.hashCode()) % 9_000)
+        51_000 + (abs(hostHandle.hashCode()) % 3_000) * 4
 
     companion object {
         const val CHANNEL_ID = "songly_social"
@@ -242,5 +283,8 @@ class SocialNotificationManager @Inject constructor(
         const val EXTRA_ENTRY_SENDER_ID = "songly_entry_sender_id"
         const val ACTION_BROADCAST_ALLOW_ENTRY = "com.songly.music.ACTION_ALLOW_ENTRY"
         const val ACTION_BROADCAST_DECLINE_ENTRY = "com.songly.music.ACTION_DECLINE_ENTRY"
+        const val ACTION_BROADCAST_ACCEPT_FRIEND = "com.songly.music.ACTION_ACCEPT_FRIEND"
+        const val ACTION_BROADCAST_DECLINE_FRIEND = "com.songly.music.ACTION_DECLINE_FRIEND"
+        const val ACTION_BROADCAST_DISMISS_INVITE = "com.songly.music.ACTION_DISMISS_INVITE"
     }
 }

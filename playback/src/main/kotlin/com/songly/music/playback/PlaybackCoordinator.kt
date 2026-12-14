@@ -87,6 +87,7 @@ class PlaybackCoordinator @Inject constructor(
 
     @Volatile
     private var pendingRemoteAnchor: RemoteSyncAnchor? = null
+    private var lastRemoteSeekAtElapsedMs: Long = 0L
 
     @Volatile
     var onTaskRemovedListener: (() -> Unit)? = null
@@ -400,6 +401,9 @@ class PlaybackCoordinator @Inject constructor(
     fun currentLivePositionMs(): Long =
         controller?.takeIf { it.isConnected }?.currentPosition?.coerceAtLeast(0L) ?: _uiState.value.positionMs
 
+    fun currentPlaybackSpeed(): Float =
+        controller?.takeIf { it.isConnected }?.playbackParameters?.speed ?: 1.0f
+
     fun dismissMiniPlayer() {
         dspController.setAutoCutMixConfig(AutoCutMixConfig(enabled = false))
         radioFetchJob?.cancel()
@@ -442,7 +446,8 @@ class PlaybackCoordinator @Inject constructor(
         index: Int,
         positionMs: Long,
         shouldPlay: Boolean,
-        speedHint: Float = 1.0f
+        speedHint: Float = 1.0f,
+        allowHardSeek: Boolean = true
     ) {
         val currentQueue = queueManager.state.value.tracks
         val incomingQueue = queue?.takeIf { it.isNotEmpty() }
@@ -493,20 +498,40 @@ class PlaybackCoordinator @Inject constructor(
                 } else {
                     null
                 }
+                lastRemoteSeekAtElapsedMs = SystemClock.elapsedRealtime()
                 mc.setPlaybackSpeed(1.0f)
                 mc.seekTo(targetIdx, targetPos)
+            } else if (mc.playbackState != Player.STATE_READY) {
+                // Keep waiting for ExoPlayer to finish buffering instead of flush-seeking repeatedly.
+                if (shouldPlay && pendingRemoteAnchor == null) {
+                    pendingRemoteAnchor = RemoteSyncAnchor(
+                        generation = queueGeneration,
+                        targetIndex = targetIdx,
+                        anchorPosMs = targetPos,
+                        anchoredAtElapsedMs = SystemClock.elapsedRealtime()
+                    )
+                }
             } else {
+                val nowElapsed = SystemClock.elapsedRealtime()
                 val livePos = mc.currentPosition.coerceAtLeast(0L)
                 val drift = kotlin.math.abs(livePos - targetPos)
-                if (drift > 450L) {
-                    mc.setPlaybackSpeed(1.0f)
+                val elapsedSinceSeek = nowElapsed - lastRemoteSeekAtElapsedMs
+                val seekCooldownElapsed = elapsedSinceSeek >= REMOTE_SEEK_COOLDOWN_MS
+                val shouldExecuteHardSeek = (drift > REMOTE_HARD_SEEK_THRESHOLD_MS && seekCooldownElapsed && allowHardSeek) ||
+                    (drift > 2_200L && seekCooldownElapsed) ||
+                    (allowHardSeek && drift > 3_500L && elapsedSinceSeek >= 700L)
+                if (shouldExecuteHardSeek) {
+                    lastRemoteSeekAtElapsedMs = nowElapsed
+                    if (kotlin.math.abs(mc.playbackParameters.speed - 1.0f) >= 0.005f) {
+                        mc.setPlaybackSpeed(1.0f)
+                    }
                     mc.seekTo(targetPos)
-                } else if (shouldPlay) {
-                    val targetSpeed = speedHint.coerceIn(0.94f, 1.06f)
+                } else if (shouldPlay && seekCooldownElapsed) {
+                    val targetSpeed = speedHint.coerceIn(0.95f, 1.05f)
                     if (kotlin.math.abs(mc.playbackParameters.speed - targetSpeed) >= 0.005f) {
                         mc.setPlaybackSpeed(targetSpeed)
                     }
-                } else if (mc.playbackParameters.speed != 1.0f) {
+                } else if (!shouldPlay && kotlin.math.abs(mc.playbackParameters.speed - 1.0f) >= 0.005f) {
                     mc.setPlaybackSpeed(1.0f)
                 }
             }
@@ -514,7 +539,9 @@ class PlaybackCoordinator @Inject constructor(
                 if (mc.playbackState == Player.STATE_IDLE) mc.prepare()
                 mc.play()
             } else if (!shouldPlay && mc.isPlaying) {
-                mc.setPlaybackSpeed(1.0f)
+                if (kotlin.math.abs(mc.playbackParameters.speed - 1.0f) >= 0.005f) {
+                    mc.setPlaybackSpeed(1.0f)
+                }
                 mc.pause()
             }
         }
@@ -885,6 +912,8 @@ class PlaybackCoordinator @Inject constructor(
         const val RADIO_PREFETCH_THRESHOLD = 3
         const val RADIO_BATCH_SIZE = 30
         const val RADIO_RETRY_COOLDOWN_MS = 20_000L
+        const val REMOTE_SEEK_COOLDOWN_MS = 2_500L
+        const val REMOTE_HARD_SEEK_THRESHOLD_MS = 750L
     }
 
     private val playerListener = object : Player.Listener {
@@ -898,7 +927,8 @@ class PlaybackCoordinator @Inject constructor(
             ) {
                 pendingRemoteAnchor = null
                 val bufferingLagMs = (SystemClock.elapsedRealtime() - anchor.anchoredAtElapsedMs).coerceAtLeast(0L)
-                if (bufferingLagMs in 80L..25_000L) {
+                if (bufferingLagMs in 250L..25_000L) {
+                    lastRemoteSeekAtElapsedMs = SystemClock.elapsedRealtime()
                     player.seekTo(anchor.targetIndex, (anchor.anchorPosMs + bufferingLagMs).coerceAtLeast(0L))
                 }
             }

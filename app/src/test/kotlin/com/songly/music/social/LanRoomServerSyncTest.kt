@@ -28,6 +28,30 @@ class LanRoomServerSyncTest {
         )
         assertFalse(tight.shouldSeek)
         assertEquals(20_200L, tight.targetPositionMs)
+        assertEquals(1.0f, tight.recommendedSpeed, 0.001f)
+
+        // Within deadband (< 105ms) keeps 1.0x at steady speed, while active elastic lock holds until <= 45ms
+        val steadyInsideDeadband = SyncDriftCalculator.evaluate(
+            remotePositionMs = 20_000L,
+            remoteIsPlaying = true,
+            remoteServerTimestampMs = 1_000L,
+            estimatedServerOffsetMs = 0L,
+            localNowMs = 1_200L,
+            localPositionMs = 20_120L,
+            currentPlaybackSpeed = 1.0f
+        )
+        assertEquals(1.0f, steadyInsideDeadband.recommendedSpeed, 0.001f)
+
+        val elasticHeld = SyncDriftCalculator.evaluate(
+            remotePositionMs = 20_000L,
+            remoteIsPlaying = true,
+            remoteServerTimestampMs = 1_000L,
+            estimatedServerOffsetMs = 0L,
+            localNowMs = 1_200L,
+            localPositionMs = 20_120L,
+            currentPlaybackSpeed = 1.018f
+        )
+        assertTrue(elasticHeld.recommendedSpeed > 1.0f)
 
         val drifted = SyncDriftCalculator.evaluate(
             remotePositionMs = 45_000L,
@@ -39,6 +63,13 @@ class LanRoomServerSyncTest {
         )
         assertTrue(drifted.shouldSeek)
         assertEquals(45_500L, drifted.targetPositionMs)
+
+        // Outlier RTT sample > 2500ms does not override valid low-RTT clock offset
+        val tracker = SyncClockTracker()
+        val goodOffset = tracker.recordSample(clientSentMs = 100L, serverNowMs = 5_120L, clientRecvMs = 140L)
+        assertEquals(5_000L, goodOffset)
+        val afterOutlier = tracker.recordSample(clientSentMs = 1_000L, serverNowMs = 9_500L, clientRecvMs = 4_200L)
+        assertEquals(5_000L, afterOutlier)
     }
 
     @Test

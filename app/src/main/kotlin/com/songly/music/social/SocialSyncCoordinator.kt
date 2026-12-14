@@ -81,6 +81,7 @@ data class SocialSyncUiState(
     val pendingJoinRequests: List<PendingJoinRequest> = emptyList(),
     val feed: List<SocialFeedMessage> = emptyList(),
     val estimatedDriftMs: Long = 0L,
+    val networkRttMs: Long = 0L,
     val statusMessage: String? = null,
     val profile: SocialProfile = SocialProfile(),
     val isCheckingHandle: Boolean = false,
@@ -131,6 +132,10 @@ class SocialSyncCoordinator @Inject constructor(
     private var suppressGuestControlUntilMs: Long = 0L
     @Volatile
     private var lastHostSignalElapsedMs: Long = 0L
+    @Volatile
+    private var joinedOnlineAtElapsedMs: Long = 0L
+    @Volatile
+    private var lastAppliedSyncServerMs: Long = 0L
     @Volatile
     private var localParticipantName: String = ""
 
@@ -412,6 +417,9 @@ class SocialSyncCoordinator @Inject constructor(
         publishSocialCollections(
             status = if (enabled) "Friend & Party alerts enabled" else "Friend & Party alerts paused"
         )
+        if (!enabled) {
+            notificationManager.cancelAllNotifications()
+        }
         evaluateInboxConnectionLifecycle(triggerCatchupPoll = enabled)
     }
 
@@ -772,6 +780,7 @@ class SocialSyncCoordinator @Inject constructor(
                 pendingJoinRequests = emptyList(),
                 feed = emptyList(),
                 estimatedDriftMs = 0L,
+                networkRttMs = 0L,
                 statusMessage = "Connecting online party (PIN: $cleanPin)…"
             )
         }
@@ -832,6 +841,7 @@ class SocialSyncCoordinator @Inject constructor(
                 pendingJoinRequests = emptyList(),
                 feed = emptyList(),
                 estimatedDriftMs = 0L,
+                networkRttMs = 0L,
                 statusMessage = "Requesting entry to party PIN \"$cleanPin\"…"
             )
         }
@@ -929,6 +939,9 @@ class SocialSyncCoordinator @Inject constructor(
                 mainScope.launch { playbackCoordinator.pause() }
             }
         }
+        prevState.pendingJoinRequests.forEach { req ->
+            notificationManager.cancelEntryApprovalNotification(req.senderId)
+        }
         hostBroadcastJob?.cancel()
         hostBroadcastJob = null
         guestControlObserverJob?.cancel()
@@ -945,6 +958,8 @@ class SocialSyncCoordinator @Inject constructor(
         clockTracker.reset()
         estimatedClockOffsetMs = 0L
         lastHostSignalElapsedMs = 0L
+        joinedOnlineAtElapsedMs = 0L
+        lastAppliedSyncServerMs = 0L
         localParticipantName = ""
         _uiState.update {
             it.copy(
@@ -958,6 +973,7 @@ class SocialSyncCoordinator @Inject constructor(
                 pendingJoinRequests = emptyList(),
                 feed = emptyList(),
                 estimatedDriftMs = 0L,
+                networkRttMs = 0L,
                 statusMessage = null
             )
         }
@@ -1013,7 +1029,7 @@ class SocialSyncCoordinator @Inject constructor(
                     livePlaying != lastPlaying ||
                     allowCtrl != lastAllowControl ||
                     userSeeked ||
-                    (now - lastTickSentAt) >= if (livePlaying) 1_200L else 5_000L
+                    (now - lastTickSentAt) >= if (livePlaying) 1_800L else 5_000L
                 ) {
                     lastTrackId = p.currentTrack?.id
                     lastPlaying = livePlaying
@@ -1037,7 +1053,7 @@ class SocialSyncCoordinator @Inject constructor(
                         pin = pin
                     )
                 }
-                delay(if (livePlaying) 320L else 1_000L)
+                delay(if (livePlaying) 450L else 1_000L)
             }
         }
     }
@@ -1301,6 +1317,7 @@ class SocialSyncCoordinator @Inject constructor(
             localSenderId in env.admittedIds
         ) {
             lastHostSignalElapsedMs = SystemClock.elapsedRealtime()
+            if (joinedOnlineAtElapsedMs == 0L) joinedOnlineAtElapsedMs = lastHostSignalElapsedMs
             val hostLabel = env.hostName.ifBlank { "Host" }
             _uiState.update {
                 it.copy(
@@ -1351,6 +1368,7 @@ class SocialSyncCoordinator @Inject constructor(
                     return
                 }
                 lastHostSignalElapsedMs = SystemClock.elapsedRealtime()
+                if (joinedOnlineAtElapsedMs == 0L) joinedOnlineAtElapsedMs = lastHostSignalElapsedMs
                 val hostLabel = env.hostName.ifBlank { "Host" }
                 _uiState.update {
                     it.copy(
@@ -1406,6 +1424,7 @@ class SocialSyncCoordinator @Inject constructor(
                     serverNowMs = env.serverNowMs,
                     clientRecvMs = System.currentTimeMillis()
                 )
+                _uiState.update { it.copy(networkRttMs = clockTracker.bestRttMs) }
             }
             "HOST_ENDED" -> {
                 val closedHost = env.hostName.ifBlank { _uiState.value.hostName.ifBlank { "Host" } }
@@ -1524,6 +1543,12 @@ class SocialSyncCoordinator @Inject constructor(
     }
 
     private fun applyRemoteOnlineSynced(env: SyncEnvelope, includeQueue: Boolean) {
+        if (!includeQueue && env.serverNowMs > 0L && env.serverNowMs < lastAppliedSyncServerMs) {
+            return
+        }
+        if (env.serverNowMs > 0L) {
+            lastAppliedSyncServerMs = env.serverNowMs
+        }
         suppressGuestControlUntilMs = System.currentTimeMillis() + 2_200L
         scope.launch {
             val sanitizedQueue: List<Track>? = if (includeQueue && env.queue.isNotEmpty()) {
@@ -1540,21 +1565,26 @@ class SocialSyncCoordinator @Inject constructor(
             mainScope.launch {
                 suppressGuestControlUntilMs = System.currentTimeMillis() + 2_000L
                 val liveLocalPos = playbackCoordinator.currentLivePositionMs()
+                val currentSpeed = playbackCoordinator.currentPlaybackSpeed()
                 val drift = SyncDriftCalculator.evaluate(
                     remotePositionMs = env.positionMs,
                     remoteIsPlaying = env.isPlaying,
                     remoteServerTimestampMs = env.serverNowMs,
                     estimatedServerOffsetMs = estimatedClockOffsetMs,
                     localNowMs = System.currentTimeMillis(),
-                    localPositionMs = liveLocalPos
+                    localPositionMs = liveLocalPos,
+                    currentPlaybackSpeed = currentSpeed
                 )
+                val calibrationReady = clockTracker.sampleCount > 0 ||
+                    (joinedOnlineAtElapsedMs > 0L && (SystemClock.elapsedRealtime() - joinedOnlineAtElapsedMs) > 1_200L)
                 _uiState.update { it.copy(estimatedDriftMs = drift.driftMs) }
                 playbackCoordinator.applyRemoteSyncState(
                     queue = sanitizedQueue,
                     index = env.currentIndex,
                     positionMs = drift.targetPositionMs,
                     shouldPlay = env.isPlaying,
-                    speedHint = drift.recommendedSpeed
+                    speedHint = drift.recommendedSpeed,
+                    allowHardSeek = calibrationReady
                 )
             }
         }

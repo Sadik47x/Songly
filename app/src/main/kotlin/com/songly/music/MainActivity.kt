@@ -194,6 +194,10 @@ class MainActivity : ComponentActivity() {
             partyPin = intent.getStringExtra(SocialNotificationManager.EXTRA_PARTY_PIN),
             inviteId = intent.getStringExtra(SocialNotificationManager.EXTRA_INVITE_ID)
         )
+        intent.removeExtra(SocialNotificationManager.EXTRA_SOCIAL_ACTION)
+        intent.removeExtra(SocialNotificationManager.EXTRA_FRIEND_HANDLE)
+        intent.removeExtra(SocialNotificationManager.EXTRA_PARTY_PIN)
+        intent.removeExtra(SocialNotificationManager.EXTRA_INVITE_ID)
     }
 }
 
@@ -283,8 +287,10 @@ private fun SonglyRoot(
         val cmd = pendingLaunch ?: return@LaunchedEffect
         welcomeDismissedThisSession = true
         settingsVm.markWelcomeSeen(BuildConfig.VERSION_CODE)
-        navController.navigate(ROUTE_SOCIAL) {
-            launchSingleTop = true
+        if (navController.currentDestination?.route != ROUTE_SOCIAL) {
+            navController.navigate(ROUTE_SOCIAL) {
+                launchSingleTop = true
+            }
         }
         onConsumeSocialLaunch(cmd)
     }
