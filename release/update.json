@@ -1,0 +1,9 @@
+{
+  "latestVersionCode": 2,
+  "latestVersionName": "1.0.0",
+  "minVersionCode": 2,
+  "force": false,
+  "apkUrl": "https://github.com/Sadik47x/Songly/releases/download/v1.0.0/Songly-v1.0.0.apk",
+  "releaseUrl": "https://github.com/Sadik47x/Songly/releases/latest",
+  "notes": "Initial v1.0.0 launch with Sleep Timer, Audio Offload, and Party Sync low-drift lock."
+}

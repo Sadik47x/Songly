@@ -1,0 +1,1198 @@
+package com.songly.music.ui.screens
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AlternateEmail
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.HowToReg
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.songly.music.core.model.PlaybackUiState
+import com.songly.music.core.ui.components.ArtworkCover
+import com.songly.music.core.ui.glass.songlyGlass
+import com.songly.music.social.FriendStatus
+import com.songly.music.social.IncomingPartyInvite
+import com.songly.music.social.SocialHandleHelper
+import com.songly.music.social.SocialSyncUiState
+import com.songly.music.social.SyncRole
+
+private val QUICK_REACTIONS = listOf("🔥", "❤️", "🎧", "✨", "⚡")
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SocialSyncScreen(
+    syncState: SocialSyncUiState,
+    playbackState: PlaybackUiState,
+    defaultDeviceName: String,
+    liquidGlass: Boolean,
+    onBack: () -> Unit,
+    onSetSocialUiOpen: (Boolean) -> Unit,
+    onSetNotificationsEnabled: (Boolean) -> Unit,
+    onSetRequireEntryApproval: (Boolean) -> Unit,
+    onSetAllowParticipantControl: (Boolean) -> Unit,
+    onApproveJoinRequest: (String) -> Unit,
+    onDeclineJoinRequest: (String) -> Unit,
+    onToggleRoomPlayPause: () -> Unit,
+    onSkipRoomNext: () -> Unit,
+    onSkipRoomPrevious: () -> Unit,
+    onClaimUsername: (String, String) -> Unit,
+    onSendFriendRequest: (String) -> Unit,
+    onAcceptFriendRequest: (String) -> Unit,
+    onDeclineFriendRequest: (String) -> Unit,
+    onRemoveFriend: (String) -> Unit,
+    onInviteFriend: (String) -> Unit,
+    onJoinFromInvite: (IncomingPartyInvite) -> Unit,
+    onDismissInvite: (String, String) -> Unit,
+    onRefreshInbox: () -> Unit,
+    onStartOnlineParty: (String, String) -> Unit,
+    onJoinOnlineParty: (String, String) -> Unit,
+    onSendReaction: (String) -> Unit,
+    onSendChat: (String) -> Unit,
+    onLeaveOrStop: () -> Unit
+) {
+    val context = LocalContext.current
+    val profile = syncState.profile
+    var displayNameDraft by remember(profile.displayName) {
+        mutableStateOf(profile.displayName.ifBlank { defaultDeviceName })
+    }
+    var handleDraft by remember(profile.handle) {
+        mutableStateOf(profile.handle)
+    }
+    var editingProfile by remember { mutableStateOf(false) }
+    var addFriendHandle by remember { mutableStateOf("") }
+    var pinInput by remember { mutableStateOf("") }
+    var chatDraft by remember { mutableStateOf("") }
+
+    var hasNotificationPermission by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasNotificationPermission = granted
+        if (granted) onSetNotificationsEnabled(true)
+    }
+
+    DisposableEffect(Unit) {
+        onSetSocialUiOpen(true)
+        onDispose { onSetSocialUiOpen(false) }
+    }
+
+    fun copyPin() {
+        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cb.setPrimaryClip(ClipData.newPlainText("Songly Party PIN", syncState.pairingPin))
+    }
+
+    fun sharePin() {
+        val sender = if (profile.handle.isNotBlank()) " (@${profile.handle})" else ""
+        val text = "Join my Songly Party Sync$sender!\nOpen Songly -> Party Sync -> Enter PIN: ${syncState.pairingPin}"
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        context.startActivity(Intent.createChooser(intent, "Invite to Songly Party"))
+    }
+
+    fun shareMyUsername() {
+        if (profile.handle.isBlank()) return
+        val text = "Add me as a friend on Songly! My username: @${profile.handle}"
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        context.startActivity(Intent.createChooser(intent, "Share Songly Username"))
+    }
+
+    val acceptedFriends = remember(syncState.friends) {
+        syncState.friends.filter { it.status == FriendStatus.ACCEPTED }
+    }
+    val canControlRoomPlayback = syncState.role == SyncRole.HOST ||
+        (syncState.role == SyncRole.GUEST && syncState.isConnected && syncState.allowParticipantControl)
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+        contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 36.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // Header
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back",
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    Column {
+                        Text(
+                            text = "Party Sync",
+                            style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Shared control, host approval & live friends",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (profile.handle.isNotBlank()) {
+                    IconButton(onClick = onRefreshInbox, enabled = !syncState.isRefreshingInbox) {
+                        if (syncState.isRefreshingInbox) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(
+                                Icons.Rounded.Refresh,
+                                contentDescription = "Refresh invites",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Status Feedback
+        syncState.statusMessage?.let { msg ->
+            item {
+                Surface(
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            }
+        }
+
+        // Host Entry Review Card (Large & High-Priority when friends request entry!)
+        if (syncState.role == SyncRole.HOST && syncState.pendingJoinRequests.isNotEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .songlyGlass(enabled = liquidGlass, shape = RoundedCornerShape(24.dp))
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.HowToReg,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "Reviewing Entry Requests (${syncState.pendingJoinRequests.size})",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    syncState.pendingJoinRequests.forEach { req ->
+                        Surface(
+                            color = Color(0xFF171720),
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "${req.name} wants to enter your Party Sync",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Button(
+                                        onClick = { onApproveJoinRequest(req.senderId) },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = Color(0xFF10B981),
+                                            contentColor = Color.Black
+                                        ),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Allow", fontWeight = FontWeight.Bold)
+                                    }
+                                    OutlinedButton(
+                                        onClick = { onDeclineJoinRequest(req.senderId) },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Decline")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Guest Waiting for Host Approval Card
+        if (syncState.role == SyncRole.GUEST && syncState.isWaitingApproval && !syncState.isConnected) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .songlyGlass(enabled = liquidGlass, shape = RoundedCornerShape(24.dp))
+                        .padding(22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                    Text(
+                        text = "Waiting for Host Approval",
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                    )
+                    Text(
+                        text = "The Host reviews every entry in this room (${syncState.pairingPin}). Once allowed, playback will start automatically.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(onClick = onLeaveOrStop, modifier = Modifier.fillMaxWidth()) {
+                        Text("Cancel Request")
+                    }
+                }
+            }
+        }
+
+        // Active Party Room (Spacious Controls, Shared Music Bar & Host Settings)
+        if (syncState.role != SyncRole.NONE && (!syncState.isWaitingApproval || syncState.isConnected)) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .songlyGlass(enabled = liquidGlass, shape = RoundedCornerShape(24.dp))
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.Public, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Text(
+                                text = if (syncState.role == SyncRole.HOST) "Hosting Online" else "Online Party",
+                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                            )
+                        }
+                        Surface(
+                            color = if (syncState.isConnected) Color(0xFF10B981).copy(alpha = 0.2f) else Color.White.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            val badge = when {
+                                syncState.role == SyncRole.HOST && syncState.isConnected -> "Online Live"
+                                syncState.isConnected -> "Online · ${syncState.estimatedDriftMs}ms"
+                                else -> "Connecting"
+                            }
+                            Text(
+                                text = badge,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (syncState.isConnected) Color(0xFF10B981) else Color.White,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    // Live Room Music Control Bar (Host always, Participants when allowed by Host!)
+                    Surface(
+                        color = Color(0xFF16161D),
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "LIVE ROOM MUSIC",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Surface(
+                                    color = if (syncState.allowParticipantControl || syncState.role == SyncRole.HOST) {
+                                        Color(0xFF10B981).copy(alpha = 0.16f)
+                                    } else {
+                                        Color.White.copy(alpha = 0.08f)
+                                    },
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        if (!canControlRoomPlayback) {
+                                            Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(12.dp))
+                                        }
+                                        Text(
+                                            text = when {
+                                                syncState.allowParticipantControl -> "Everyone Can Control"
+                                                syncState.role == SyncRole.HOST -> "Host Control"
+                                                else -> "Host Only"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                }
+                            }
+
+                            val activeTrack = playbackState.currentTrack
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                if (activeTrack != null) {
+                                    ArtworkCover(
+                                        artworkUrl = activeTrack.artworkUrl,
+                                        contentDescription = activeTrack.title,
+                                        modifier = Modifier.size(52.dp),
+                                        cornerRadius = 12.dp
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(52.dp)
+                                            .background(Color.White.copy(alpha = 0.08f), RoundedCornerShape(12.dp)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Rounded.MusicNote, contentDescription = null)
+                                    }
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = activeTrack?.title ?: "No song playing yet",
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = activeTrack?.artist ?: if (canControlRoomPlayback) "Play any song to sync everyone" else "Waiting for Host to pick a track",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                IconButton(
+                                    onClick = onSkipRoomPrevious,
+                                    enabled = canControlRoomPlayback
+                                ) {
+                                    Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous", modifier = Modifier.size(28.dp))
+                                }
+                                Surface(
+                                    onClick = { if (canControlRoomPlayback) onToggleRoomPlayPause() },
+                                    enabled = canControlRoomPlayback,
+                                    shape = CircleShape,
+                                    color = if (canControlRoomPlayback) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.14f)
+                                ) {
+                                    Box(
+                                        modifier = Modifier.size(48.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                            contentDescription = "Play or Pause",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(28.dp)
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = onSkipRoomNext,
+                                    enabled = canControlRoomPlayback
+                                ) {
+                                    Icon(Icons.Rounded.SkipNext, contentDescription = "Next", modifier = Modifier.size(28.dp))
+                                }
+                            }
+                        }
+                    }
+
+                    // Host Permissions Controls
+                    if (syncState.role == SyncRole.HOST) {
+                        Surface(
+                            color = Color.White.copy(alpha = 0.05f),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Allow Participants Control Music",
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                                        )
+                                        Text(
+                                            text = "Friends in room can play, pause, skip & pick tracks",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Switch(
+                                        checked = syncState.allowParticipantControl,
+                                        onCheckedChange = onSetAllowParticipantControl
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Review Entry (Allow / Decline)",
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                                        )
+                                        Text(
+                                            text = "You approve every friend before they join",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Switch(
+                                        checked = syncState.requireEntryApproval,
+                                        onCheckedChange = onSetRequireEntryApproval
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF16161D), RoundedCornerShape(16.dp))
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "PARTY PIN",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = syncState.pairingPin,
+                            style = MaterialTheme.typography.headlineMedium.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(onClick = ::copyPin, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Copy PIN")
+                        }
+                        Button(onClick = ::sharePin, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Share PIN")
+                        }
+                    }
+
+                    if (syncState.role == SyncRole.HOST && acceptedFriends.isNotEmpty()) {
+                        Text(
+                            text = "Quick Invite Friends",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            acceptedFriends.forEach { friend ->
+                                FilledTonalButton(onClick = { onInviteFriend(friend.handle) }) {
+                                    Text("Invite @${friend.handle}")
+                                }
+                            }
+                        }
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        syncState.members.forEach { member ->
+                            Surface(
+                                color = Color.White.copy(alpha = 0.1f),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text(
+                                    text = member,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly
+                    ) {
+                        QUICK_REACTIONS.forEach { emoji ->
+                            Surface(
+                                color = Color.White.copy(alpha = 0.12f),
+                                shape = RoundedCornerShape(14.dp),
+                                onClick = { onSendReaction(emoji) }
+                            ) {
+                                Text(
+                                    text = emoji,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = chatDraft,
+                            onValueChange = { chatDraft = it },
+                            placeholder = { Text("Send message to party…") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = {
+                                if (chatDraft.isNotBlank()) {
+                                    onSendChat(chatDraft)
+                                    chatDraft = ""
+                                }
+                            }
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Send")
+                        }
+                    }
+
+                    OutlinedButton(onClick = onLeaveOrStop, modifier = Modifier.fillMaxWidth()) {
+                        Text(if (syncState.role == SyncRole.HOST) "End Party" else "Leave Party")
+                    }
+                }
+            }
+
+            if (syncState.feed.isNotEmpty()) {
+                item {
+                    Text("Live Room Activity", style = MaterialTheme.typography.titleMedium)
+                }
+                items(syncState.feed.asReversed(), key = { it.id }) { msg ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .songlyGlass(enabled = liquidGlass, shape = RoundedCornerShape(14.dp))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (msg.isSystem) msg.body else "${msg.sender}: ${msg.body}",
+                            style = if (msg.isSystem) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
+                            color = if (msg.isSystem) MaterialTheme.colorScheme.primary else Color.Unspecified
+                        )
+                    }
+                }
+            }
+        }
+
+        // Notifications Toggle Card
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .songlyGlass(enabled = liquidGlass, shape = RoundedCornerShape(22.dp))
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (profile.notificationsEnabled && hasNotificationPermission) {
+                                Icons.Rounded.NotificationsActive
+                            } else {
+                                Icons.Rounded.Notifications
+                            },
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Column {
+                            Text(
+                                text = "Friend & Party Notifications",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "1-tap notification alerts when a friend invites you",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = profile.notificationsEnabled && hasNotificationPermission,
+                        onCheckedChange = { wantEnable ->
+                            if (wantEnable && !hasNotificationPermission &&
+                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                            ) {
+                                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                onSetNotificationsEnabled(wantEnable)
+                            }
+                        }
+                    )
+                }
+                if (!hasNotificationPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    FilledTonalButton(
+                        onClick = { notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Allow Notifications Permission")
+                    }
+                }
+            }
+        }
+
+        // Unique Username Identity Card
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .songlyGlass(enabled = liquidGlass, shape = RoundedCornerShape(24.dp))
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (profile.handle.isBlank() || editingProfile) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.AlternateEmail,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = if (profile.handle.isBlank()) "Create Your Unique Username" else "Edit Username",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                            )
+                        }
+                        if (editingProfile && profile.handle.isNotBlank()) {
+                            IconButton(onClick = { editingProfile = false }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Cancel")
+                            }
+                        }
+                    }
+                    Text(
+                        text = "Pick a unique @username so friends can add you and send live Party Invites anywhere.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = displayNameDraft,
+                        onValueChange = { displayNameDraft = it.take(28) },
+                        label = { Text("Display Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = handleDraft,
+                        onValueChange = { handleDraft = SocialHandleHelper.filterTyping(it) },
+                        prefix = { Text("@") },
+                        label = { Text("Unique Username") },
+                        placeholder = { Text("sadik_07") },
+                        supportingText = { Text("3-20 lowercase letters, numbers, or _") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        onClick = {
+                            onClaimUsername(handleDraft, displayNameDraft)
+                            editingProfile = false
+                        },
+                        enabled = !syncState.isCheckingHandle && SocialHandleHelper.isValidHandle(handleDraft),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (syncState.isCheckingHandle) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(if (profile.handle.isBlank()) "Claim Unique @username" else "Save @username")
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                Icons.Rounded.Verified,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Column {
+                                Text(
+                                    text = "@${profile.handle}",
+                                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = profile.displayName.ifBlank { defaultDeviceName },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Row {
+                            IconButton(onClick = ::shareMyUsername) {
+                                Icon(Icons.Rounded.Share, contentDescription = "Share username")
+                            }
+                            IconButton(onClick = { editingProfile = true }) {
+                                Icon(Icons.Rounded.Edit, contentDescription = "Edit username")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Incoming Party Invites
+        if (syncState.incomingInvites.isNotEmpty() && syncState.role == SyncRole.NONE) {
+            items(syncState.incomingInvites, key = { it.inviteId }) { invite ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .songlyGlass(enabled = liquidGlass, shape = RoundedCornerShape(22.dp))
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Party Invite · @${invite.hostHandle}",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    val detail = if (invite.trackTitle.isNotBlank()) {
+                        "Listening to ${invite.trackTitle}" +
+                            if (invite.trackArtist.isNotBlank()) " — ${invite.trackArtist}" else ""
+                    } else {
+                        "${invite.hostDisplayName} wants to listen together"
+                    }
+                    Text(
+                        text = detail,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = { onJoinFromInvite(invite) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Join Party")
+                        }
+                        OutlinedButton(
+                            onClick = { onDismissInvite(invite.inviteId, invite.hostHandle) },
+                            modifier = Modifier.weight(0.7f)
+                        ) {
+                            Text("Dismiss")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Incoming Friend Requests
+        if (syncState.incomingRequests.isNotEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .songlyGlass(enabled = liquidGlass, shape = RoundedCornerShape(22.dp))
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Friend Requests",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    syncState.incomingRequests.forEach { req ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color.White.copy(alpha = 0.06f), RoundedCornerShape(14.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = req.fromDisplayName.ifBlank { "@${req.fromHandle}" },
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = "@${req.fromHandle}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                IconButton(onClick = { onDeclineFriendRequest(req.fromHandle) }) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Decline")
+                                }
+                                FilledTonalButton(onClick = { onAcceptFriendRequest(req.fromHandle) }) {
+                                    Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Accept")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (syncState.role == SyncRole.NONE) {
+            // Friends Card
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .songlyGlass(enabled = liquidGlass, shape = RoundedCornerShape(24.dp))
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.PersonAdd, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text(
+                            text = "Friends",
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = addFriendHandle,
+                            onValueChange = { addFriendHandle = SocialHandleHelper.filterTyping(it) },
+                            prefix = { Text("@") },
+                            placeholder = { Text("friend_username") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                onSendFriendRequest(addFriendHandle)
+                                addFriendHandle = ""
+                            },
+                            enabled = profile.handle.isNotBlank() && SocialHandleHelper.isValidHandle(addFriendHandle)
+                        ) {
+                            Text("Add")
+                        }
+                    }
+
+                    if (syncState.friends.isEmpty()) {
+                        Text(
+                            text = if (profile.handle.isBlank()) {
+                                "Claim your @username above, then add friends to invite them with a notification alert."
+                            } else {
+                                "No friends added yet. Enter a friend's @username above to connect!"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        syncState.friends.forEach { friend ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color.White.copy(alpha = 0.06f), RoundedCornerShape(16.dp))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = friend.displayName.ifBlank { "@${friend.handle}" },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val sub = if (friend.status == FriendStatus.PENDING_OUTGOING) {
+                                        "@${friend.handle} · Request sent"
+                                    } else {
+                                        "@${friend.handle}"
+                                    }
+                                    Text(
+                                        text = sub,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (friend.status == FriendStatus.ACCEPTED) {
+                                        FilledTonalButton(onClick = { onInviteFriend(friend.handle) }) {
+                                            Text("Invite")
+                                        }
+                                    }
+                                    IconButton(onClick = { onRemoveFriend(friend.handle) }) {
+                                        Icon(
+                                            Icons.Rounded.DeleteOutline,
+                                            contentDescription = "Remove friend",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Custom PIN Sync Room Setup (Larger card with pre-host toggles!)
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .songlyGlass(enabled = liquidGlass, shape = RoundedCornerShape(24.dp))
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.Public, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text(
+                            text = "Host or Join Sync Room",
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                        )
+                    }
+                    Text(
+                        text = "Set any custom PIN (or leave blank when hosting for auto 6-digit PIN). Host approves every entry.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Allow Participants Control Music",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = syncState.allowParticipantControl,
+                            onCheckedChange = onSetAllowParticipantControl
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Review Entry (Allow / Decline)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = syncState.requireEntryApproval,
+                            onCheckedChange = onSetRequireEntryApproval
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = pinInput,
+                        onValueChange = { raw ->
+                            pinInput = raw.filter { ch -> ch.isLetterOrDigit() || ch == '-' || ch == '_' }.take(16)
+                        },
+                        label = { Text("Custom PIN (min 3 chars)") },
+                        placeholder = { Text("e.g. 8899 or SADIK1") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = { onStartOnlineParty(pinInput.trim(), displayNameDraft.trim()) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.Groups, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Host Party")
+                        }
+                        OutlinedButton(
+                            onClick = { onJoinOnlineParty(pinInput.trim(), displayNameDraft.trim()) },
+                            enabled = pinInput.trim().length >= 3,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Join by PIN")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

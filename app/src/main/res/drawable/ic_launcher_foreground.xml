@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Dark obsidian squircle medallion inside adaptive safe zone -->
+    <path
+        android:fillColor="#D8100D1D"
+        android:pathData="M54,25 C71,25 83,37 83,54 C83,71 71,83 54,83 C37,83 25,71 25,54 C25,37 37,25 54,25 Z" />
+
+    <!-- Iridescent outer rim ring -->
+    <path
+        android:pathData="M54,25 C71,25 83,37 83,54 C83,71 71,83 54,83 C37,83 25,71 25,54 C25,37 37,25 54,25 Z"
+        android:strokeWidth="1.9">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="25"
+                android:startY="25"
+                android:endX="83"
+                android:endY="83">
+                <item android:color="#FFFF4B72" android:offset="0.0" />
+                <item android:color="#FFA855F7" android:offset="0.5" />
+                <item android:color="#FF22D3EE" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- SONGLY 5-bar kinetic S-wave sound crest (centered symmetrically around 54,54) -->
+    <!-- Bar 1 (top-left acoustic pulse) -->
+    <path android:pathData="M37.7,44 C39.19,44 40.4,45.21 40.4,46.7 L40.4,55.3 C40.4,56.79 39.19,58 37.7,58 C36.21,58 35,56.79 35,55.3 L35,46.7 C35,45.21 36.21,44 37.7,44 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="35"
+                android:startY="44"
+                android:endX="73"
+                android:endY="68">
+                <item android:color="#FFFF5C80" android:offset="0.0" />
+                <item android:color="#FFC084FC" android:offset="0.55" />
+                <item android:color="#FF38BDF8" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Bar 2 (upper-mid peak) -->
+    <path android:pathData="M45.85,35 C47.34,35 48.55,36.21 48.55,37.7 L48.55,60.3 C48.55,61.79 47.34,63 45.85,63 C44.36,63 43.15,61.79 43.15,60.3 L43.15,37.7 C43.15,36.21 44.36,35 45.85,35 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="35"
+                android:startY="35"
+                android:endX="73"
+                android:endY="73">
+                <item android:color="#FFFF7597" android:offset="0.0" />
+                <item android:color="#FFD8B4FE" android:offset="0.55" />
+                <item android:color="#FF67E8F9" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Bar 3 (center luminous spine) -->
+    <path android:pathData="M54,32 C55.49,32 56.7,33.21 56.7,34.7 L56.7,73.3 C56.7,74.79 55.49,76 54,76 C52.51,76 51.3,74.79 51.3,73.3 L51.3,34.7 C51.3,33.21 52.51,32 54,32 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="54"
+                android:startY="32"
+                android:endX="54"
+                android:endY="76">
+                <item android:color="#FFFFFFFF" android:offset="0.0" />
+                <item android:color="#FFFFD6E3" android:offset="0.55" />
+                <item android:color="#FFC4B5FD" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Bar 4 (lower-mid trough) -->
+    <path android:pathData="M62.15,45 C63.64,45 64.85,46.21 64.85,47.7 L64.85,70.3 C64.85,71.79 63.64,73 62.15,73 C60.66,73 59.45,71.79 59.45,70.3 L59.45,47.7 C59.45,46.21 60.66,45 62.15,45 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="35"
+                android:startY="35"
+                android:endX="73"
+                android:endY="73">
+                <item android:color="#FFFF5C80" android:offset="0.0" />
+                <item android:color="#FFA855F7" android:offset="0.5" />
+                <item android:color="#FF22D3EE" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Bar 5 (bottom-right trailing resonance) -->
+    <path android:pathData="M70.3,50 C71.79,50 73,51.21 73,52.7 L73,61.3 C73,62.79 71.79,64 70.3,64 C68.81,64 67.6,62.79 67.6,61.3 L67.6,52.7 C67.6,51.21 68.81,50 70.3,50 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="40"
+                android:startY="40"
+                android:endX="73"
+                android:endY="68">
+                <item android:color="#FFC084FC" android:offset="0.0" />
+                <item android:color="#FF22D3EE" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>
