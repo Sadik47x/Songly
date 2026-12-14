@@ -29,7 +29,8 @@ class AppUpdaterTest {
             {
               "latestVersionCode": 4,
               "latestVersionName": "1.2.0",
-              "minVersionCode": 4,
+              "minVersionCode": 2,
+              "force": true,
               "apkUrl": "https://example.com/songly-1.2.0.apk",
               "notes": "Security and playback update"
             }

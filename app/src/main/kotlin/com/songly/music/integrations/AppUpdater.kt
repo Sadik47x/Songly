@@ -80,7 +80,7 @@ object UpdateManifestParser {
                 apkUrl = apkUrl,
                 releaseUrl = releaseUrl,
                 releaseNotes = notes,
-                isMandatory = minCode > currentVersionCode
+                isMandatory = forceFlag || minCode > currentVersionCode
             )
         }
 
