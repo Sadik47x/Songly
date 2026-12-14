@@ -1,17 +1,17 @@
 <div align="center">
 
-<img src="https://img.shields.io/badge/%E2%99%AB%20SONGLY-Hi--Fi%20Android%20Music%20Client-0F172A?style=for-the-badge&labelColor=6366F1&color=0F172A" alt="Songly Banner" height="44" />
+<img src="https://img.shields.io/badge/%E2%99%AB%20SONGLY-Android%20Music%20Player-0F172A?style=for-the-badge&labelColor=6366F1&color=0F172A" alt="Songly Banner" height="44" />
 
-<h3>Liquid Glass • Smart DJ Crossmix • Party Sync • Multi-Source Streaming</h3>
+<h3>Liquid Glass UI • Dual-Deck Crossmix • 10-Band EQ • Synced Lyrics • Party Sync</h3>
 
 <p>
-  <strong>Native Android music player</strong> built with Kotlin, Jetpack Compose, and Media3 ExoPlayer.<br/>
-  Designed &amp; developed by <strong>Sadik</strong>.
+  Native Android music player built with Kotlin, Jetpack Compose, and Media3 ExoPlayer.<br/>
+  No ads, no subscriptions, and full support for multi-source streaming, local audio, and real-time shared listening.
 </p>
 
 <p>
   <a href="https://github.com/Sadik47x/Songly/releases/latest">
-    <img src="https://img.shields.io/badge/Download-APK%20v1.0.0-10B981?style=for-the-badge&logo=android&logoColor=white" alt="Download APK" />
+    <img src="https://img.shields.io/badge/Download-APK%20v1.0.0-10B981?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v1.0.0" />
   </a>
   <a href="https://github.com/Sadik47x">
     <img src="https://img.shields.io/badge/GitHub-Sadik47x-24292F?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Sadik47x" />
@@ -39,17 +39,58 @@
 
 ---
 
-## Core Capabilities
+## Install APK
 
-| Feature | Details |
+1. Open [**Releases**](https://github.com/Sadik47x/Songly/releases/latest) and download **`Songly-v1.0.0.apk`**.
+2. Open the APK on your Android device (**Android 8.0 Oreo** or newer) and tap **Install**.
+3. If Google Play Protect asks to scan an app installed outside the Play Store, allow the quick scan or choose **Install anyway** — Songly is open source and built directly from this repository.
+
+> **In-App Updates:** Songly checks [GitHub Releases](https://github.com/Sadik47x/Songly/releases) for newer versions so you can download and install updates without hunting for links again.
+
+---
+
+## Features
+
+### Playback, Search & Discovery
+- **Home & Live Charts:** Horizontal carousels with Top Charts, Trending releases, mood filters, and seasonal picks.
+- **Multi-Source Engine:** Prioritizes YouTube Music audio (**Earth**), with extended streaming catalogs (**Jupiter** & add-on servers), Navidrome/Subsonic support, and your device's local library (**Offline / MediaStore** FLAC, WAV, ALAC, MP3).
+- **Typo-Tolerant Search & Auto-Radio:** Fast search with instant suggestions, plus continuous artist/genre-matched queue extension so music never runs dry.
+- **Spotify Playlist Importer:** Paste any public Spotify playlist or album link (handles 100+ track playlists automatically, no Spotify login needed), rename playlists anytime, and download tracks for offline playback.
+- **Full Queue Control:** Drag-to-reorder tracks, play next, clear/shuffle, and optional mini-player toggle.
+
+### Audio Lab, Smart DJ & Sleep Timer
+- **Dual-Deck Crossmix (`Deck A` / `Deck B`):** Beat-aware transitions with 6 selectable styles — **Smooth Blend**, **Pro Club Mix**, **Echo-Out Drop**, **Bass Swap**, **Filter Sweep**, and **Chill Drop**.
+- **Auto-Cut Mix:** Automatic highlight segment transitions with BPM beat tracking and soft-knee headroom limiting.
+- **10-Band Studio Equalizer:** ISO bands (`32 Hz` to `16 kHz`) with presets (**Flat**, **Deep Bass**, **Audiophile**, **Vocal Focus**, **Club / EDM**, **Warm Acoustic**, **Late Night**, **Custom**), preamp, sub-bass shelf, mid-side stereo spatializer, RMS loudness auto-leveling, and silence skipping.
+- **Sleep Timer:** Preset countdown timers (`10m` – `60m`) or **End of Current Track** with a smooth volume fade-out before pausing.
+- **Custom AI Mixes & Flow:** Optional bring-your-own OpenAI-compatible key for prompt-driven mixes (plus an offline local taste engine fallback) and **Flow**, a vertical full-screen track discovery feed.
+
+### Liquid Glass UI & Synced Lyrics
+- **Adaptive Artwork Player:** Dynamic color extraction from album art, frosted glass blur (`RenderEffect`) with an optional Pure Black AMOLED theme, and smooth swipe-down collapse from the full player.
+- **Karaoke Synced Lyrics:** Multi-provider fetching (`TTML`, word-level `ELRC`, `LRC`, plain text), offline lyric caching, and optional translation / romanization.
+
+### Party Sync, Friends & Ecosystem
+- **Global PIN Rooms:** Host or join synchronized listening rooms across Wi-Fi and mobile data using `AES-256-GCM` encrypted TLS WebSockets + HTTPS fallback relay, min-RTT NTP clock compensation, and automatic speed drift locking.
+- **Host Controls & Notifications:** Approve or decline incoming guests (**Allow** / **Decline** notification actions), toggle guest playback control permissions, and cleanly end rooms for all participants when the host leaves.
+- **Verified `@username` Friends:** Claim a handle backed by an `ECDSA` keypair, add friends, and send real-time party invites directly from the now-playing sheet.
+- **Listening Stats:** Accurate track/artist play counts and total minutes with exportable PNG recap share cards.
+- **Integrations & Auto:** **Last.fm** scrobbling, **ListenBrainz**, **Discord Rich Presence** (via optional user token in Settings), and **Android Auto** playback controls.
+
+---
+
+## Privacy, Battery & Permissions
+
+Songly contains **zero ads**, **zero analytics brokers**, and never uploads your listening history or third-party account tokens.
+
+| Feature / Permission | Why Songly Requests It |
 | :--- | :--- |
-| **Liquid Glass Player** | Dynamic artwork palette extraction, frosted RenderEffect surfaces, drag-to-collapse sheet, and reorderable queue. |
-| **Smart DJ & Crossmix** | Dual-deck ExoPlayer transitions (`Smooth Blend`, `Bass Swap`, `Pro Club Mix`, `Echo-Out Drop`, `Filter Sweep`) with BPM beat-matching and headroom limiting. |
-| **Audio Lab & Sleep Timer** | 10-band RBJ peaking EQ, sub-bass shelf, mid-side stereo width, loudness normalization, silence skip, and fade-out Sleep Timer (`10m–60m` or end of track). |
-| **Party Sync & Friends** | Global PIN rooms (`AES-256-GCM` encrypted), Host Allow/Decline entry review, shared playback controls, min-RTT NTP + elastic speed sync (`<= 40ms` deadband), and `ECDSA`-signed `@username` invites. |
-| **Spotify Importer & Library** | Zero-login full playlist/album matching (`>100` tracks paginated), playlist renaming, offline downloads, and local `MediaStore` Hi-Fi scanner. |
-| **Synced Lyrics & Stats** | Multi-provider word-level/line lyrics (`TTML`/`ELRC`/`LRC`), offline lyrics cache, optional AI Mix/Translation, ListenBrainz/Last.fm scrobbling, and exact Listening Stats with share cards. |
-| **Battery & Update Ready** | Media3 Hardware Audio Offload when DSP is bypassed, Smart Party Socket Sleep, GitHub soft/force updater, and privacy-safe opt-in diagnostics. |
+| `INTERNET` / `ACCESS_NETWORK_STATE` | Streaming audio, synced lyrics, Party Sync rooms, scrobbling, and update checks. |
+| `READ_MEDIA_AUDIO` / `READ_EXTERNAL_STORAGE` (<= Android 12) | Scanning local music folders already on your phone. |
+| `POST_NOTIFICATIONS` | Media controls, Party Sync admission prompts, and friend invites. |
+| `REQUEST_INSTALL_PACKAGES` | Strictly optional — only used when you tap **Update Now** inside Settings. |
+
+- **Hardware Audio Offload:** When EQ and DSP effects are switched off, ExoPlayer hands audio decoding off to hardware for lower battery drain.
+- **Clean Shutdown:** Swiping Songly away from Recents tears down active playback and stops the foreground media service cleanly.
 
 ---
 
@@ -58,58 +99,49 @@
 ```text
 Songly/
 ├── core/
-│   ├── model/       # Immutable domain models (Track, Playlist, LyricsDocument, PlaybackUiState)
-│   ├── network/     # OkHttp + Ktor + Kotlinx Serialization networking stack
-│   ├── database/    # Room DB (v3) with @Upsert integrity + encrypted DataStore settings
-│   └── ui/          # Theme, Palette accent extraction, Liquid Glass modifiers & shared rows
+│   ├── model/       # Domain models (Track, Playlist, LyricsDocument, DSP & UI state)
+│   ├── network/     # OkHttp + Ktor + Kotlinx Serialization networking layer
+│   ├── database/    # Room database (with @Upsert playlist safety) + DataStore preferences
+│   └── ui/          # Compose Material 3 theme, dynamic artwork palette & Liquid Glass surfaces
 ├── source/
-│   ├── api/         # MusicSource & SourceRegistry abstraction
-│   ├── local/       # Android MediaStore local Hi-Fi audio scanner
-│   ├── innertube/   # YouTube Music catalog & stream pipeline
-│   └── extra/       # Extended audio catalogs, Navidrome/Subsonic & custom extension servers
-├── lyrics/          # Multi-provider lyrics resolver, cache & translation helpers
-├── playback/        # Dual-deck SonglyMediaService, Audio Offload, DSP processor, Crossmix & Queue
-└── app/             # Jetpack Compose UI, Party Sync, Spotify importer, Updater & Telemetry
+│   ├── api/         # Unified MusicSource & SourceRegistry contracts
+│   ├── local/       # MediaStore local audio scanner
+│   ├── innertube/   # YouTube Music search, browse & stream resolution
+│   └── extra/       # Extended streaming sources & custom server addons
+├── lyrics/          # Multi-provider lyric resolver, parser & offline cache
+├── playback/        # Dual-deck Media3 service, Audio Offload, Biquad DSP, Crossmix & Queue
+└── app/             # Compose UI, Party Sync, Spotify importer, Scrobbling & In-App Updater
 ```
 
 ---
 
-## Build & Release Configuration
+## Build from Source
 
-### Run Tests & Debug Build
+**Requirements:** JDK 17+, Android SDK Platform 36 (`minSdk 26`, `targetSdk 36`).
 
 ```powershell
+# Run unit tests (20 suites / 57 tests)
 .\gradlew.bat :core:model:test testDebugUnitTest
+
+# Build debug APK
 .\gradlew.bat :app:assembleDebug
 ```
 
-### Signed Release APK
-
-1. Keep your signing keystore and `keystore.properties` **local only** (both are ignored in `.gitignore`).
-2. Configure optional launch endpoints in `local.properties` before compiling:
-
-```properties
-UPDATE_MANIFEST_URL=https://raw.githubusercontent.com/Sadik47x/Songly/main/release/update.json
-TELEMETRY_ENDPOINT=https://your-worker.workers.dev/event
-FEEDBACK_URL=https://github.com/Sadik47x/Songly/issues
-SONGLY_DISCORD_APP_ID=YOUR_DISCORD_APP_ID
-```
-
-3. Build the minified signed release APK:
-
-```powershell
-.\gradlew.bat :app:assembleRelease
-```
+**Core Stack:** Kotlin `2.1.20` • Jetpack Compose (`2025.04.01` BOM) • AndroidX Media3 `1.6.1` • Hilt `2.56.1` • Room `2.7.1` • Ktor `3.1.2` • OkHttp `4.12.0` • Coil `3.1.0`
 
 ---
 
-## Privacy & Connect
+## Connect
 
-- **Privacy First:** Anonymous usage/crash counters use a random SHA-256 install hash only when configured and opted in under **Settings → Updates & Privacy**. Tokens, handles, and listening histories are never collected.
-- **Developer:** **Sadik Mondal** — [GitHub (Sadik47x)](https://github.com/Sadik47x) • [LinkedIn (sadik-mondal)](https://www.linkedin.com/in/sadik-mondal) • [Instagram (@sadik.yr)](https://www.instagram.com/sadik.yr/) • [X (@sadik_fr)](https://x.com/sadik_fr)
+Developed by **Sadik Mondal**
+
+- **GitHub:** [@Sadik47x](https://github.com/Sadik47x)
+- **LinkedIn:** [sadik-mondal](https://www.linkedin.com/in/sadik-mondal)
+- **Instagram:** [@sadik.yr](https://www.instagram.com/sadik.yr/)
+- **X (Twitter):** [@sadik_fr](https://x.com/sadik_fr)
 
 ---
 
 <div align="center">
-  <sub>Licensed under the <a href="./LICENSE">MIT License</a> • Built with care by Sadik</sub>
+  <sub>Released under the <a href="./LICENSE">MIT License</a></sub>
 </div>
