@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -32,8 +33,12 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
@@ -75,15 +80,21 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -235,14 +246,34 @@ fun SocialSyncScreen(
     }
     val canControlRoomPlayback = syncState.role == SyncRole.HOST ||
         (syncState.role == SyncRole.GUEST && syncState.isConnected && syncState.allowParticipantControl)
+    val isGuestLocked = syncState.role == SyncRole.GUEST && syncState.isConnected && !syncState.allowParticipantControl
+    val uiScope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
+    val pinBringIntoView = remember { BringIntoViewRequester() }
+    val chatBringIntoView = remember { BringIntoViewRequester() }
+    val handleBringIntoView = remember { BringIntoViewRequester() }
+    val addFriendBringIntoView = remember { BringIntoViewRequester() }
+
+    fun Modifier.scrollIntoViewOnFocus(requester: BringIntoViewRequester): Modifier =
+        this
+            .bringIntoViewRequester(requester)
+            .onFocusEvent { evt ->
+                if (evt.isFocused) {
+                    uiScope.launch {
+                        delay(260L)
+                        requester.bringIntoView()
+                    }
+                }
+            }
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .navigationBarsPadding(),
+            .navigationBarsPadding()
+            .imePadding(),
         contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 36.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // Header
         item {
@@ -489,9 +520,38 @@ fun SocialSyncScreen(
                                             text = when {
                                                 syncState.allowParticipantControl -> "Everyone Can Control"
                                                 syncState.role == SyncRole.HOST -> "Host Control"
-                                                else -> "Host Only"
+                                                else -> "Locked • Host Only"
                                             },
                                             style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (isGuestLocked) {
+                                Surface(
+                                    color = Color.White.copy(alpha = 0.08f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.16f)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Lock,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = "You are on ${syncState.hostName.ifBlank { "Host" }}'s Party • Controls Locked",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            color = Color.White,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                 }
@@ -546,7 +606,12 @@ fun SocialSyncScreen(
                                     onClick = onSkipRoomPrevious,
                                     enabled = canControlRoomPlayback
                                 ) {
-                                    Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous", modifier = Modifier.size(28.dp))
+                                    Icon(
+                                        Icons.Rounded.SkipPrevious,
+                                        contentDescription = "Previous",
+                                        tint = if (canControlRoomPlayback) Color.White else Color.White.copy(alpha = 0.3f),
+                                        modifier = Modifier.size(28.dp)
+                                    )
                                 }
                                 Surface(
                                     onClick = { if (canControlRoomPlayback) onToggleRoomPlayPause() },
@@ -559,10 +624,14 @@ fun SocialSyncScreen(
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
-                                            imageVector = if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                            contentDescription = "Play or Pause",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(28.dp)
+                                            imageVector = when {
+                                                !canControlRoomPlayback -> Icons.Rounded.Lock
+                                                playbackState.isPlaying -> Icons.Rounded.Pause
+                                                else -> Icons.Rounded.PlayArrow
+                                            },
+                                            contentDescription = if (canControlRoomPlayback) "Play or Pause" else "Locked by Host",
+                                            tint = if (canControlRoomPlayback) Color.White else Color.White.copy(alpha = 0.78f),
+                                            modifier = Modifier.size(if (canControlRoomPlayback) 28.dp else 22.dp)
                                         )
                                     }
                                 }
@@ -570,7 +639,12 @@ fun SocialSyncScreen(
                                     onClick = onSkipRoomNext,
                                     enabled = canControlRoomPlayback
                                 ) {
-                                    Icon(Icons.Rounded.SkipNext, contentDescription = "Next", modifier = Modifier.size(28.dp))
+                                    Icon(
+                                        Icons.Rounded.SkipNext,
+                                        contentDescription = "Next",
+                                        tint = if (canControlRoomPlayback) Color.White else Color.White.copy(alpha = 0.3f),
+                                        modifier = Modifier.size(28.dp)
+                                    )
                                 }
                             }
                         }
@@ -615,11 +689,11 @@ fun SocialSyncScreen(
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = "Review Entry (Allow / Decline)",
+                                            text = "Review Unknown PIN Entries",
                                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                                         )
                                         Text(
-                                            text = "You approve every friend before they join",
+                                            text = "Invited friends auto-join; toggle on to review PIN strangers",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -732,7 +806,19 @@ fun SocialSyncScreen(
                             onValueChange = { chatDraft = it },
                             placeholder = { Text("Send message to party…") },
                             singleLine = true,
-                            modifier = Modifier.weight(1f)
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(
+                                onSend = {
+                                    if (chatDraft.isNotBlank()) {
+                                        onSendChat(chatDraft)
+                                        chatDraft = ""
+                                    }
+                                    focusManager.clearFocus()
+                                }
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .scrollIntoViewOnFocus(chatBringIntoView)
                         )
                         IconButton(
                             onClick = {
@@ -740,6 +826,7 @@ fun SocialSyncScreen(
                                     onSendChat(chatDraft)
                                     chatDraft = ""
                                 }
+                                focusManager.clearFocus()
                             }
                         ) {
                             Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Send")
@@ -769,6 +856,107 @@ fun SocialSyncScreen(
                             text = if (msg.isSystem) msg.body else "${msg.sender}: ${msg.body}",
                             style = if (msg.isSystem) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
                             color = if (msg.isSystem) MaterialTheme.colorScheme.primary else Color.Unspecified
+                        )
+                    }
+                }
+            }
+        }
+
+        // Quick Host or Join Party Card (Right at top when idle so PIN field never gets lost or blocked)
+        if (syncState.role == SyncRole.NONE) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .songlyGlass(enabled = liquidGlass, shape = RoundedCornerShape(24.dp))
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.Public, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text(
+                            text = "Start or Join Party",
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                        )
+                    }
+                    Text(
+                        text = "Anyone with your PIN (or invite) syncs right away. Toggle options below anytime.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    OutlinedTextField(
+                        value = pinInput,
+                        onValueChange = { raw ->
+                            pinInput = raw.filter { ch -> ch.isLetterOrDigit() || ch == '-' || ch == '_' }.take(16)
+                        },
+                        label = { Text("Party PIN (blank to auto-generate)") },
+                        placeholder = { Text("e.g. 8899 or SADIK1") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(
+                            onDone = { focusManager.clearFocus() }
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .scrollIntoViewOnFocus(pinBringIntoView)
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = {
+                                focusManager.clearFocus()
+                                onStartOnlineParty(pinInput.trim(), displayNameDraft.trim())
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.Groups, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Host Party")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                focusManager.clearFocus()
+                                onJoinOnlineParty(pinInput.trim(), displayNameDraft.trim())
+                            },
+                            enabled = pinInput.trim().length >= 3,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Join by PIN")
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Everyone Can Control Music",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = syncState.allowParticipantControl,
+                            onCheckedChange = onSetAllowParticipantControl
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Review Unknown PIN Entries",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = syncState.requireEntryApproval,
+                            onCheckedChange = onSetRequireEntryApproval
                         )
                     }
                 }
@@ -885,7 +1073,10 @@ fun SocialSyncScreen(
                         onValueChange = { displayNameDraft = it.take(28) },
                         label = { Text("Display Name") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .scrollIntoViewOnFocus(handleBringIntoView)
                     )
                     OutlinedTextField(
                         value = handleDraft,
@@ -895,7 +1086,11 @@ fun SocialSyncScreen(
                         placeholder = { Text("sadik_07") },
                         supportingText = { Text("3-20 lowercase letters, numbers, or _") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .scrollIntoViewOnFocus(handleBringIntoView)
                     )
                     Button(
                         onClick = {
@@ -1086,10 +1281,15 @@ fun SocialSyncScreen(
                             prefix = { Text("@") },
                             placeholder = { Text("friend_username") },
                             singleLine = true,
-                            modifier = Modifier.weight(1f)
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+                            modifier = Modifier
+                                .weight(1f)
+                                .scrollIntoViewOnFocus(addFriendBringIntoView)
                         )
                         Button(
                             onClick = {
+                                focusManager.clearFocus()
                                 onSendFriendRequest(addFriendHandle)
                                 addFriendHandle = ""
                             },
@@ -1102,7 +1302,7 @@ fun SocialSyncScreen(
                     if (syncState.friends.isEmpty()) {
                         Text(
                             text = if (profile.handle.isBlank()) {
-                                "Claim your @username above, then add friends to invite them with a notification alert."
+                                "Claim your @username above to add friends and send 1-tap invites."
                             } else {
                                 "No friends added yet. Enter a friend's @username above to connect!"
                             },
@@ -1152,92 +1352,6 @@ fun SocialSyncScreen(
                                     }
                                 }
                             }
-                        }
-                    }
-                }
-            }
-
-            // Custom PIN Sync Room Setup (Larger card with pre-host toggles!)
-            item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .songlyGlass(enabled = liquidGlass, shape = RoundedCornerShape(24.dp))
-                        .padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(Icons.Rounded.Public, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text(
-                            text = "Host or Join Sync Room",
-                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
-                        )
-                    }
-                    Text(
-                        text = "Set any custom PIN (or leave blank when hosting for auto 6-digit PIN). Host approves every entry.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Allow Participants Control Music",
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Switch(
-                            checked = syncState.allowParticipantControl,
-                            onCheckedChange = onSetAllowParticipantControl
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Review Entry (Allow / Decline)",
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Switch(
-                            checked = syncState.requireEntryApproval,
-                            onCheckedChange = onSetRequireEntryApproval
-                        )
-                    }
-
-                    OutlinedTextField(
-                        value = pinInput,
-                        onValueChange = { raw ->
-                            pinInput = raw.filter { ch -> ch.isLetterOrDigit() || ch == '-' || ch == '_' }.take(16)
-                        },
-                        label = { Text("Custom PIN (min 3 chars)") },
-                        placeholder = { Text("e.g. 8899 or SADIK1") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(
-                            onClick = { onStartOnlineParty(pinInput.trim(), displayNameDraft.trim()) },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Rounded.Groups, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Host Party")
-                        }
-                        OutlinedButton(
-                            onClick = { onJoinOnlineParty(pinInput.trim(), displayNameDraft.trim()) },
-                            enabled = pinInput.trim().length >= 3,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Join by PIN")
                         }
                     }
                 }

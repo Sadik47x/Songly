@@ -85,9 +85,30 @@ class PlaybackCoordinator @Inject constructor(
         val anchoredAtElapsedMs: Long
     )
 
+    data class UserPlaybackMutation(
+        val seq: Long = 0L,
+        val queueChanged: Boolean = false
+    )
+
+    private val _userMutation = MutableStateFlow(UserPlaybackMutation())
+    val userMutation: StateFlow<UserPlaybackMutation> = _userMutation.asStateFlow()
+
+    @Volatile
+    private var isGuestControlLocked: Boolean = false
+
     @Volatile
     private var pendingRemoteAnchor: RemoteSyncAnchor? = null
     private var lastRemoteSeekAtElapsedMs: Long = 0L
+
+    fun setGuestControlLocked(locked: Boolean) {
+        isGuestControlLocked = locked
+    }
+
+    private fun recordUserMutation(queueChanged: Boolean) {
+        _userMutation.update { prev ->
+            UserPlaybackMutation(seq = prev.seq + 1L, queueChanged = queueChanged)
+        }
+    }
 
     @Volatile
     var onTaskRemovedListener: (() -> Unit)? = null
@@ -221,8 +242,10 @@ class PlaybackCoordinator @Inject constructor(
     }
 
     fun playQueue(tracks: List<Track>, startIndex: Int = 0) {
+        if (isGuestControlLocked) return
         dspController.setAutoCutMixConfig(AutoCutMixConfig(enabled = false))
         startQueueInternal(tracks, startIndex, markRadioActive = false)
+        recordUserMutation(queueChanged = true)
     }
 
     /**
@@ -235,7 +258,7 @@ class PlaybackCoordinator @Inject constructor(
         startIndex: Int = 0,
         mixMode: CrossmixMode = CrossmixMode.DJ_PRO_MIX
     ) {
-        if (tracks.isEmpty()) return
+        if (isGuestControlLocked || tracks.isEmpty()) return
         val sliceMs = sliceSeconds.coerceIn(20, 120) * 1_000L
         dspController.setAutoCutMixConfig(
             AutoCutMixConfig(
@@ -253,6 +276,7 @@ class PlaybackCoordinator @Inject constructor(
             markRadioActive = false,
             startPositionMs = firstEntryMs
         )
+        recordUserMutation(queueChanged = true)
     }
 
     /**
@@ -260,10 +284,12 @@ class PlaybackCoordinator @Inject constructor(
      * instead of queuing unrelated search/feed items.
      */
     fun playRadio(seed: Track) {
+        if (isGuestControlLocked) return
         dspController.setAutoCutMixConfig(AutoCutMixConfig(enabled = false))
         val cleanSeed = RadioTrackFilter.cleanTrackMetadata(seed)
         startQueueInternal(listOf(cleanSeed), startIndex = 0, markRadioActive = true)
         maybeExtendInfiniteRadio(listOf(cleanSeed), 0)
+        recordUserMutation(queueChanged = true)
     }
 
     fun playSingle(track: Track) = playQueue(listOf(track), 0)
@@ -298,6 +324,7 @@ class PlaybackCoordinator @Inject constructor(
     }
 
     fun playNext(track: Track) {
+        if (isGuestControlLocked) return
         val wasEmpty = queueManager.state.value.tracks.isEmpty()
         queueManager.enqueueNext(track)
         if (wasEmpty) {
@@ -311,21 +338,27 @@ class PlaybackCoordinator @Inject constructor(
         val insertIdx = (mc.currentMediaItemIndex + 1).coerceIn(0, mc.mediaItemCount)
         mc.addMediaItem(insertIdx, MediaItemMapper.toMediaItem(track))
         syncQueueSnapshot()
+        recordUserMutation(queueChanged = true)
     }
 
     fun togglePlayPause() {
+        if (isGuestControlLocked) return
         val mc = controller
         if (mc == null || !mc.isConnected) {
             ensureConnected()
             pendingPlaybackAction = { togglePlayPause() }
             return
         }
-        if (mc.isPlaying) mc.pause() else {
+        if (mc.isPlaying || mc.playWhenReady) {
+            mc.playWhenReady = false
+            mc.pause()
+        } else {
             if (mc.playbackState == Player.STATE_IDLE && mc.mediaItemCount > 0) {
                 mc.prepare()
             }
             mc.play()
         }
+        recordUserMutation(queueChanged = false)
     }
 
     fun pause() {
@@ -398,6 +431,21 @@ class PlaybackCoordinator @Inject constructor(
             }
         }
 
+    suspend fun liveControlSnapshot(): Triple<Int, Long, Boolean> =
+        withContext(Dispatchers.Main.immediate) {
+            val mc = controller
+            if (mc != null && mc.isConnected) {
+                Triple(
+                    mc.currentMediaItemIndex.coerceAtLeast(0),
+                    mc.currentPosition.coerceAtLeast(0L),
+                    mc.playWhenReady
+                )
+            } else {
+                val snap = _uiState.value
+                Triple(snap.currentIndex.coerceAtLeast(0), snap.positionMs.coerceAtLeast(0L), snap.isPlaying)
+            }
+        }
+
     fun currentLivePositionMs(): Long =
         controller?.takeIf { it.isConnected }?.currentPosition?.coerceAtLeast(0L) ?: _uiState.value.positionMs
 
@@ -405,6 +453,7 @@ class PlaybackCoordinator @Inject constructor(
         controller?.takeIf { it.isConnected }?.playbackParameters?.speed ?: 1.0f
 
     fun dismissMiniPlayer() {
+        if (isGuestControlLocked) return
         dspController.setAutoCutMixConfig(AutoCutMixConfig(enabled = false))
         radioFetchJob?.cancel()
         radioFetchJob = null
@@ -447,10 +496,17 @@ class PlaybackCoordinator @Inject constructor(
         positionMs: Long,
         shouldPlay: Boolean,
         speedHint: Float = 1.0f,
-        allowHardSeek: Boolean = true
+        allowHardSeek: Boolean = true,
+        expectedTrackId: String? = null
     ) {
         val currentQueue = queueManager.state.value.tracks
         val incomingQueue = queue?.takeIf { it.isNotEmpty() }
+        val resolvedStartIdx = if (incomingQueue != null && expectedTrackId != null) {
+            incomingQueue.indexOfFirst { it.id == expectedTrackId }.takeIf { it >= 0 }
+                ?: index.coerceIn(0, incomingQueue.lastIndex)
+        } else {
+            index
+        }
         if (incomingQueue != null && incomingQueue.map { it.id } != currentQueue.map { it.id }) {
             queueGeneration += 1L
             val targetGen = queueGeneration
@@ -458,7 +514,7 @@ class PlaybackCoordinator @Inject constructor(
             pendingRemoteAnchor = if (shouldPlay) {
                 RemoteSyncAnchor(
                     generation = targetGen,
-                    targetIndex = index.coerceIn(0, incomingQueue.lastIndex),
+                    targetIndex = resolvedStartIdx.coerceIn(0, incomingQueue.lastIndex),
                     anchorPosMs = targetPos,
                     anchoredAtElapsedMs = SystemClock.elapsedRealtime()
                 )
@@ -466,7 +522,7 @@ class PlaybackCoordinator @Inject constructor(
                 null
             }
             radioFetchJob?.cancel()
-            queueManager.setQueue(incomingQueue, index)
+            queueManager.setQueue(incomingQueue, resolvedStartIdx)
             scope.launch {
                 withContext(Dispatchers.IO) {
                     runCatching { trackDao.upsertAll(incomingQueue.map { it.toEntity() }) }
@@ -484,7 +540,15 @@ class PlaybackCoordinator @Inject constructor(
         }
 
         val mc = controller ?: return
-        val targetIdx = index.coerceIn(0, (mc.mediaItemCount - 1).coerceAtLeast(0))
+        var targetIdx = index.coerceIn(0, (mc.mediaItemCount - 1).coerceAtLeast(0))
+        if (expectedTrackId != null && currentQueue.isNotEmpty()) {
+            if (currentQueue.getOrNull(targetIdx)?.id != expectedTrackId) {
+                val foundIdx = currentQueue.indexOfFirst { it.id == expectedTrackId }
+                if (foundIdx >= 0 && foundIdx < mc.mediaItemCount) {
+                    targetIdx = foundIdx
+                }
+            }
+        }
         val targetPos = positionMs.coerceAtLeast(0L)
         if (mc.mediaItemCount > 0) {
             if (targetIdx != mc.currentMediaItemIndex) {
@@ -501,9 +565,14 @@ class PlaybackCoordinator @Inject constructor(
                 lastRemoteSeekAtElapsedMs = SystemClock.elapsedRealtime()
                 mc.setPlaybackSpeed(1.0f)
                 mc.seekTo(targetIdx, targetPos)
+            } else if (!shouldPlay) {
+                // Stop buffering/playing cleanly when Host pauses or plays audio outside Songly.
+                pendingRemoteAnchor = null
+                if (kotlin.math.abs(mc.playbackParameters.speed - 1.0f) >= 0.005f) {
+                    mc.setPlaybackSpeed(1.0f)
+                }
             } else if (mc.playbackState != Player.STATE_READY) {
-                // Keep waiting for ExoPlayer to finish buffering instead of flush-seeking repeatedly.
-                if (shouldPlay && pendingRemoteAnchor == null) {
+                if (pendingRemoteAnchor == null) {
                     pendingRemoteAnchor = RemoteSyncAnchor(
                         generation = queueGeneration,
                         targetIndex = targetIdx,
@@ -526,64 +595,79 @@ class PlaybackCoordinator @Inject constructor(
                         mc.setPlaybackSpeed(1.0f)
                     }
                     mc.seekTo(targetPos)
-                } else if (shouldPlay && seekCooldownElapsed) {
+                } else if (seekCooldownElapsed) {
                     val targetSpeed = speedHint.coerceIn(0.95f, 1.05f)
                     if (kotlin.math.abs(mc.playbackParameters.speed - targetSpeed) >= 0.005f) {
                         mc.setPlaybackSpeed(targetSpeed)
                     }
-                } else if (!shouldPlay && kotlin.math.abs(mc.playbackParameters.speed - 1.0f) >= 0.005f) {
-                    mc.setPlaybackSpeed(1.0f)
                 }
             }
-            if (shouldPlay && !mc.isPlaying) {
+            if (shouldPlay && (!mc.isPlaying || !mc.playWhenReady)) {
                 if (mc.playbackState == Player.STATE_IDLE) mc.prepare()
+                mc.playWhenReady = true
                 mc.play()
-            } else if (!shouldPlay && mc.isPlaying) {
+            } else if (!shouldPlay && (mc.isPlaying || mc.playWhenReady)) {
+                pendingRemoteAnchor = null
                 if (kotlin.math.abs(mc.playbackParameters.speed - 1.0f) >= 0.005f) {
                     mc.setPlaybackSpeed(1.0f)
                 }
+                mc.playWhenReady = false
                 mc.pause()
             }
         }
     }
 
     fun seekTo(positionMs: Long) {
-        controller?.seekTo(positionMs.coerceAtLeast(0L))
-        _uiState.update { it.copy(positionMs = positionMs.coerceAtLeast(0L)) }
+        if (isGuestControlLocked) return
+        val clean = positionMs.coerceAtLeast(0L)
+        controller?.seekTo(clean)
+        _uiState.update { it.copy(positionMs = clean) }
+        recordUserMutation(queueChanged = false)
     }
 
     fun skipNext() {
+        if (isGuestControlLocked) return
         val mc = controller ?: return
-        if (mc.hasNextMediaItem()) mc.seekToNextMediaItem()
+        if (mc.hasNextMediaItem()) {
+            mc.seekToNextMediaItem()
+            recordUserMutation(queueChanged = false)
+        }
     }
 
     fun skipPrevious() {
+        if (isGuestControlLocked) return
         val mc = controller ?: return
         if (mc.currentPosition > 4_000L || !mc.hasPreviousMediaItem()) {
             mc.seekTo(0L)
         } else {
             mc.seekToPreviousMediaItem()
         }
+        recordUserMutation(queueChanged = false)
     }
 
     fun selectQueueIndex(index: Int) {
+        if (isGuestControlLocked) return
         val mc = controller ?: return
         if (index in 0 until mc.mediaItemCount) {
             mc.seekTo(index, 0L)
             mc.play()
+            recordUserMutation(queueChanged = false)
         }
     }
 
     fun removeFromQueue(index: Int) {
+        if (isGuestControlLocked) return
         queueManager.removeAt(index)
         val mc = controller ?: return
         if (index in 0 until mc.mediaItemCount) {
             mc.removeMediaItem(index)
         }
         syncQueueSnapshot()
+        recordUserMutation(queueChanged = true)
     }
 
     fun moveQueueItem(fromIndex: Int, toIndex: Int) {
+        if (isGuestControlLocked) return
         val size = queueManager.state.value.tracks.size
         if (fromIndex !in 0 until size || toIndex !in 0 until size || fromIndex == toIndex) return
         queueManager.moveItem(fromIndex, toIndex)
@@ -592,18 +676,22 @@ class PlaybackCoordinator @Inject constructor(
             mc.moveMediaItem(fromIndex, toIndex)
         }
         syncQueueSnapshot()
+        recordUserMutation(queueChanged = true)
     }
 
     fun toggleShuffle() {
+        if (isGuestControlLocked) return
         val enabled = queueManager.toggleShuffle()
         val qState = queueManager.state.value
         val currentPos = controller?.currentPosition ?: 0L
         val wasPlaying = controller?.isPlaying ?: false
         applyQueueToController(qState.tracks, qState.currentIndex, wasPlaying, currentPos)
         _uiState.update { it.copy(shuffleEnabled = enabled) }
+        recordUserMutation(queueChanged = true)
     }
 
     fun cycleRepeat() {
+        if (isGuestControlLocked) return
         val mode = queueManager.cycleRepeat()
         controller?.repeatMode = when (mode) {
             RepeatMode.OFF -> Player.REPEAT_MODE_OFF

@@ -11,7 +11,7 @@
 
 <p>
   <a href="https://github.com/Sadik47x/Songly/releases/latest">
-    <img src="https://img.shields.io/badge/Download-APK%20v1.0.1-10B981?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v1.0.1" />
+    <img src="https://img.shields.io/badge/Download-APK%20v1.0.2-10B981?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v1.0.2" />
   </a>
   <a href="https://github.com/Sadik47x">
     <img src="https://img.shields.io/badge/GitHub-Sadik47x-24292F?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Sadik47x" />
@@ -41,7 +41,7 @@
 
 ## Install APK
 
-1. Open [**Releases**](https://github.com/Sadik47x/Songly/releases/latest) and download **`Songly-v1.0.1.apk`**.
+1. Open [**Releases**](https://github.com/Sadik47x/Songly/releases/latest) and download **`Songly-v1.0.2.apk`**.
 2. Open the APK on your Android device (**Android 8.0 Oreo** or newer) and tap **Install**.
 3. If Google Play Protect asks to scan an app installed outside the Play Store, allow the quick scan or choose **Install anyway** — Songly is open source and built directly from this repository.
 

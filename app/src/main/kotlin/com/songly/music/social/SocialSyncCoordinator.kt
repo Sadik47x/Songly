@@ -72,7 +72,7 @@ data class SocialSyncUiState(
     val role: SyncRole = SyncRole.NONE,
     val isConnected: Boolean = false,
     val isWaitingApproval: Boolean = false,
-    val requireEntryApproval: Boolean = true,
+    val requireEntryApproval: Boolean = false,
     val allowParticipantControl: Boolean = false,
     val roomCode: String = "",
     val pairingPin: String = "",
@@ -121,6 +121,7 @@ class SocialSyncCoordinator @Inject constructor(
     private val onlineMembers = LinkedHashSet<String>()
     private val admittedGuestIds = LinkedHashSet<String>()
     private val confirmedGuestIds = LinkedHashSet<String>()
+    private val invitedTokens = LinkedHashSet<String>()
     private val localSenderId: String = UUID.randomUUID().toString().take(12)
     private var hostBroadcastJob: Job? = null
     private var guestControlObserverJob: Job? = null
@@ -129,13 +130,15 @@ class SocialSyncCoordinator @Inject constructor(
     @Volatile
     private var estimatedClockOffsetMs: Long = 0L
     @Volatile
-    private var suppressGuestControlUntilMs: Long = 0L
-    @Volatile
     private var lastHostSignalElapsedMs: Long = 0L
     @Volatile
     private var joinedOnlineAtElapsedMs: Long = 0L
     @Volatile
     private var lastAppliedSyncServerMs: Long = 0L
+    @Volatile
+    private var lastSyncQueueReqAtElapsedMs: Long = 0L
+    @Volatile
+    private var pendingJoinInviteToken: String = ""
     @Volatile
     private var localParticipantName: String = ""
 
@@ -157,6 +160,20 @@ class SocialSyncCoordinator @Inject constructor(
 
     fun defaultDeviceName(): String =
         Build.MODEL?.takeIf { it.isNotBlank() } ?: "Songly Phone"
+
+    private fun myDisplayLabel(): String =
+        localParticipantName.ifBlank {
+            persisted.profile.displayName.ifBlank {
+                persisted.profile.handle.ifBlank { defaultDeviceName() }
+            }
+        }
+
+    private fun syncLockStateToPlayer() {
+        val s = _uiState.value
+        playbackCoordinator.setGuestControlLocked(
+            s.role == SyncRole.GUEST && s.isConnected && !s.allowParticipantControl
+        )
+    }
 
     fun hasNotificationPermission(): Boolean = notificationManager.hasNotificationPermission()
 
@@ -394,16 +411,6 @@ class SocialSyncCoordinator @Inject constructor(
         val state = _uiState.value
         if (state.role == SyncRole.HOST || (state.role == SyncRole.GUEST && state.isConnected && state.allowParticipantControl)) {
             playbackCoordinator.seekTo(positionMs)
-            if (state.role == SyncRole.GUEST) {
-                val p = playbackCoordinator.uiState.value
-                sendGuestControlPacket(
-                    includeQueue = false,
-                    queue = emptyList(),
-                    index = p.currentIndex.coerceAtLeast(0),
-                    positionMs = positionMs,
-                    isPlaying = p.isPlaying
-                )
-            }
         }
     }
 
@@ -654,6 +661,8 @@ class SocialSyncCoordinator @Inject constructor(
             startOnlineParty(customPin = generatedPin, displayName = myName)
             generatedPin
         }
+        val inviteToken = UUID.randomUUID().toString().replace("-", "").take(10)
+        synchronized(roomStateLock) { invitedTokens.add(inviteToken) }
 
         val track = playbackCoordinator.uiState.value.currentTrack
         _uiState.update { it.copy(statusMessage = "Sending party invite to @$targetHandle…") }
@@ -666,6 +675,7 @@ class SocialSyncCoordinator @Inject constructor(
                     fromHandle = me.handle,
                     fromDisplayName = myName,
                     pin = pinToShare,
+                    inviteToken = inviteToken,
                     trackTitle = track?.title.orEmpty(),
                     trackArtist = track?.artist.orEmpty(),
                     sentAtMs = System.currentTimeMillis()
@@ -688,7 +698,7 @@ class SocialSyncCoordinator @Inject constructor(
         val myName = persisted.profile.displayName.ifBlank {
             persisted.profile.handle.ifBlank { defaultDeviceName() }
         }
-        joinOnlineParty(invite.pin, myName)
+        joinOnlineParty(invite.pin, myName, inviteToken = invite.inviteToken)
     }
 
     fun dismissInvite(inviteId: String, hostHandle: String = "") {
@@ -813,13 +823,14 @@ class SocialSyncCoordinator @Inject constructor(
         relay.connect()
     }
 
-    fun joinOnlineParty(pin: String, guestName: String = "") {
+    fun joinOnlineParty(pin: String, guestName: String = "", inviteToken: String = "") {
         val cleanPin = pin.trim()
         if (cleanPin.length < 3) {
             _uiState.update { it.copy(statusMessage = "Enter the Party PIN (3+ chars) to join") }
             return
         }
         leaveOrStop()
+        pendingJoinInviteToken = inviteToken.trim()
         val myName = guestName.trim().ifBlank {
             persisted.profile.displayName.ifBlank {
                 persisted.profile.handle.ifBlank { defaultDeviceName() }
@@ -872,7 +883,7 @@ class SocialSyncCoordinator @Inject constructor(
         val current = _uiState.value
         val relay = onlineRelay ?: return
         if (!current.isConnected) return
-        val sender = current.hostName.ifBlank { defaultDeviceName() }
+        val sender = myDisplayLabel()
         val env = SyncEnvelope(
             type = "REACTION",
             senderId = localSenderId,
@@ -889,7 +900,7 @@ class SocialSyncCoordinator @Inject constructor(
         val current = _uiState.value
         val relay = onlineRelay ?: return
         if (clean.isBlank() || !current.isConnected) return
-        val sender = current.hostName.ifBlank { defaultDeviceName() }
+        val sender = myDisplayLabel()
         val env = SyncEnvelope(
             type = "CHAT",
             senderId = localSenderId,
@@ -948,18 +959,22 @@ class SocialSyncCoordinator @Inject constructor(
         guestControlObserverJob = null
         pingJob?.cancel()
         pingJob = null
+        playbackCoordinator.setGuestControlLocked(false)
         prevRelay?.close()
         onlineRelay = null
         synchronized(roomStateLock) {
             onlineMembers.clear()
             admittedGuestIds.clear()
             confirmedGuestIds.clear()
+            invitedTokens.clear()
         }
         clockTracker.reset()
         estimatedClockOffsetMs = 0L
         lastHostSignalElapsedMs = 0L
         joinedOnlineAtElapsedMs = 0L
         lastAppliedSyncServerMs = 0L
+        lastSyncQueueReqAtElapsedMs = 0L
+        pendingJoinInviteToken = ""
         localParticipantName = ""
         _uiState.update {
             it.copy(
@@ -984,6 +999,7 @@ class SocialSyncCoordinator @Inject constructor(
         hostBroadcastJob = scope.launch {
             var lastTrackId: String? = null
             var lastQueueIds: List<String> = emptyList()
+            var lastSentWindowIds: Set<String> = emptySet()
             var lastPlaying: Boolean? = null
             var lastAllowControl: Boolean? = null
             var lastSentPosMs = 0L
@@ -994,20 +1010,24 @@ class SocialSyncCoordinator @Inject constructor(
                 val (liveIndex, livePosMs, livePlaying) = playbackCoordinator.livePositionSnapshot()
                 val allowCtrl = _uiState.value.allowParticipantControl
                 val currIds = p.queue.map { it.id }
+                val activeTrack = p.queue.getOrNull(liveIndex) ?: p.currentTrack
+                val activeTrackId = activeTrack?.id
                 val now = System.currentTimeMillis()
                 val elapsed = (now - lastTickSentAt).coerceAtLeast(0L)
                 val expectedPos = if (lastPlaying == true) lastSentPosMs + elapsed else lastSentPosMs
                 val userSeeked = lastTickSentAt > 0L && abs(livePosMs - expectedPos) > 650L
+                val movedOutsideSentWindow = activeTrackId != null && activeTrackId !in lastSentWindowIds
 
                 val admittedSnapshot = synchronized(roomStateLock) { admittedGuestIds.toList() }
-                if (currIds != lastQueueIds && currIds.isNotEmpty()) {
+                if ((currIds != lastQueueIds || movedOutsideSentWindow) && currIds.isNotEmpty()) {
                     lastQueueIds = currIds
-                    lastTrackId = p.currentTrack?.id
+                    lastTrackId = activeTrackId
                     lastPlaying = livePlaying
                     lastAllowControl = allowCtrl
                     lastSentPosMs = livePosMs
                     lastTickSentAt = now
-                    val (windowQueue, windowIdx) = SyncJson.fitQueueWindow(p.queue, liveIndex)
+                    val (windowQueue, windowIdx) = SyncJson.fitQueueWindow(p.queue, liveIndex, maxTracks = 8)
+                    lastSentWindowIds = windowQueue.map { it.id }.toSet()
                     sendRoomEnvelope(
                         SyncEnvelope(
                             type = "QUEUE_UPDATE",
@@ -1016,6 +1036,7 @@ class SocialSyncCoordinator @Inject constructor(
                             pin = pin,
                             roomCode = "PIN $pin",
                             queue = windowQueue,
+                            activeTrack = activeTrack,
                             currentIndex = windowIdx,
                             positionMs = livePosMs,
                             isPlaying = livePlaying,
@@ -1025,13 +1046,13 @@ class SocialSyncCoordinator @Inject constructor(
                         ),
                         pin = pin
                     )
-                } else if (p.currentTrack?.id != lastTrackId ||
+                } else if (activeTrackId != lastTrackId ||
                     livePlaying != lastPlaying ||
                     allowCtrl != lastAllowControl ||
                     userSeeked ||
                     (now - lastTickSentAt) >= if (livePlaying) 1_800L else 5_000L
                 ) {
-                    lastTrackId = p.currentTrack?.id
+                    lastTrackId = activeTrackId
                     lastPlaying = livePlaying
                     lastAllowControl = allowCtrl
                     lastSentPosMs = livePosMs
@@ -1043,6 +1064,7 @@ class SocialSyncCoordinator @Inject constructor(
                             hostName = hostName,
                             pin = pin,
                             roomCode = "PIN $pin",
+                            activeTrack = activeTrack,
                             currentIndex = liveIndex,
                             positionMs = livePosMs,
                             isPlaying = livePlaying,
@@ -1065,17 +1087,28 @@ class SocialSyncCoordinator @Inject constructor(
                 val guestName = env.name.trim().ifBlank { "Friend" }
                 val state = _uiState.value
 
-                val alreadyAdmitted = !state.requireEntryApproval ||
+                val hasValidInvite = env.inviteToken.isNotBlank() &&
+                    synchronized(roomStateLock) { env.inviteToken in invitedTokens }
+                val alreadyAdmitted = !state.requireEntryApproval || hasValidInvite ||
                     synchronized(roomStateLock) { guestId in admittedGuestIds }
 
-                // Already approved guest reconnecting / requesting sync state
                 if (alreadyAdmitted) {
                     val (memberList, admittedSnapshot) = synchronized(roomStateLock) {
                         admittedGuestIds.add(guestId)
                         onlineMembers.add(guestName)
                         onlineMembers.toList() to admittedGuestIds.toList()
                     }
-                    _uiState.update { it.copy(members = memberList, statusMessage = "$guestName joined your party!") }
+                    _uiState.update {
+                        it.copy(
+                            members = memberList,
+                            pendingJoinRequests = it.pendingJoinRequests.filterNot { r -> r.senderId == guestId },
+                            statusMessage = if (hasValidInvite) {
+                                "$guestName joined via invite!"
+                            } else {
+                                "$guestName joined your party!"
+                            }
+                        )
+                    }
                     val p = playbackCoordinator.uiState.value
                     val now = System.currentTimeMillis()
                     sendRoomEnvelope(
@@ -1088,6 +1121,7 @@ class SocialSyncCoordinator @Inject constructor(
                             pin = pin,
                             members = memberList,
                             admittedIds = admittedSnapshot,
+                            activeTrack = p.currentTrack,
                             currentIndex = p.currentIndex.coerceAtLeast(0),
                             positionMs = p.positionMs,
                             isPlaying = p.isPlaying,
@@ -1098,7 +1132,7 @@ class SocialSyncCoordinator @Inject constructor(
                         pin = pin
                     )
                     if (p.queue.isNotEmpty()) {
-                        val (windowQueue, windowIdx) = SyncJson.fitQueueWindow(p.queue, p.currentIndex)
+                        val (windowQueue, windowIdx) = SyncJson.fitQueueWindow(p.queue, p.currentIndex, maxTracks = 8)
                         sendRoomEnvelope(
                             SyncEnvelope(
                                 type = "QUEUE_UPDATE",
@@ -1108,6 +1142,7 @@ class SocialSyncCoordinator @Inject constructor(
                                 hostName = hostTitle,
                                 pin = pin,
                                 queue = windowQueue,
+                                activeTrack = p.currentTrack,
                                 currentIndex = windowIdx,
                                 positionMs = p.positionMs,
                                 isPlaying = p.isPlaying,
@@ -1119,7 +1154,6 @@ class SocialSyncCoordinator @Inject constructor(
                         )
                     }
                 } else {
-                    // Add to Host Entry Review queue and inform guest they're waiting for approval
                     val alreadyPending = state.pendingJoinRequests.any { it.senderId == guestId }
                     if (!alreadyPending) {
                         val req = PendingJoinRequest(
@@ -1153,6 +1187,37 @@ class SocialSyncCoordinator @Inject constructor(
                     )
                 }
             }
+            "SYNC_REQ" -> {
+                val guestId = env.senderId.ifBlank { return }
+                val state = _uiState.value
+                val isAdmitted = synchronized(roomStateLock) {
+                    !state.requireEntryApproval || guestId in admittedGuestIds
+                }
+                if (!isAdmitted) return
+                val p = playbackCoordinator.uiState.value
+                if (p.queue.isEmpty()) return
+                val admittedSnapshot = synchronized(roomStateLock) { admittedGuestIds.toList() }
+                val (windowQueue, windowIdx) = SyncJson.fitQueueWindow(p.queue, p.currentIndex, maxTracks = 8)
+                sendRoomEnvelope(
+                    SyncEnvelope(
+                        type = "QUEUE_UPDATE",
+                        senderId = localSenderId,
+                        targetSenderId = guestId,
+                        roomCode = "PIN $pin",
+                        hostName = hostTitle,
+                        pin = pin,
+                        queue = windowQueue,
+                        activeTrack = p.currentTrack,
+                        currentIndex = windowIdx,
+                        positionMs = p.positionMs,
+                        isPlaying = p.isPlaying,
+                        allowParticipantControl = state.allowParticipantControl,
+                        admittedIds = admittedSnapshot,
+                        serverNowMs = System.currentTimeMillis()
+                    ),
+                    pin = pin
+                )
+            }
             "LEAVE" -> {
                 val state = _uiState.value
                 val allowedSender = synchronized(roomStateLock) {
@@ -1180,10 +1245,9 @@ class SocialSyncCoordinator @Inject constructor(
                 _uiState.update {
                     it.copy(
                         members = memberList,
-                        statusMessage = "$noticeText — room paused"
+                        statusMessage = noticeText
                     )
                 }
-                mainScope.launch { playbackCoordinator.pause() }
                 sendRoomEnvelope(
                     SyncEnvelope(
                         type = "MEMBERS",
@@ -1210,22 +1274,36 @@ class SocialSyncCoordinator @Inject constructor(
                         type = "CHAT",
                         hostName = actor,
                         text = if (env.queue.isNotEmpty()) {
-                            "queued ${env.queue.getOrNull(env.currentIndex)?.title ?: "music"}"
+                            "queued ${env.activeTrack?.title ?: env.queue.getOrNull(env.currentIndex)?.title ?: "music"}"
                         } else if (env.isPlaying) {
-                            "updated playback"
+                            "started playback"
                         } else {
                             "paused music"
                         },
                         serverNowMs = System.currentTimeMillis()
                     )
                 )
-                mainScope.launch {
-                    playbackCoordinator.applyRemoteSyncState(
-                        queue = env.queue.takeIf { it.isNotEmpty() },
-                        index = env.currentIndex,
-                        positionMs = env.positionMs,
-                        shouldPlay = env.isPlaying
-                    )
+                scope.launch {
+                    val sanitizedQueue = if (env.queue.isNotEmpty()) {
+                        env.queue.map { track ->
+                            if (track.sourceType == AudioSourceType.LOCAL) {
+                                bridgeLocalTrackToOnline(track)
+                            } else {
+                                track
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                    mainScope.launch {
+                        playbackCoordinator.applyRemoteSyncState(
+                            queue = sanitizedQueue,
+                            index = env.currentIndex,
+                            positionMs = env.positionMs,
+                            shouldPlay = env.isPlaying,
+                            expectedTrackId = env.activeTrack?.id
+                        )
+                    }
                 }
             }
             "PING" -> {
@@ -1279,6 +1357,7 @@ class SocialSyncCoordinator @Inject constructor(
                             senderId = localSenderId,
                             name = myName,
                             pin = pin,
+                            inviteToken = pendingJoinInviteToken,
                             clientSentMs = System.currentTimeMillis()
                         ),
                         pin = pin
@@ -1343,6 +1422,7 @@ class SocialSyncCoordinator @Inject constructor(
                 )
             }
             startGuestControlObserverIfNeeded()
+            syncLockStateToPlayer()
             triggerClockCalibrationBurst(pin)
         }
 
@@ -1383,6 +1463,7 @@ class SocialSyncCoordinator @Inject constructor(
                 }
                 applyRemoteOnlineSynced(env, includeQueue = env.queue.isNotEmpty())
                 startGuestControlObserverIfNeeded()
+                syncLockStateToPlayer()
                 triggerClockCalibrationBurst(pin)
             }
             "ROOM_SETTINGS" -> {
@@ -1399,17 +1480,20 @@ class SocialSyncCoordinator @Inject constructor(
                     )
                 }
                 startGuestControlObserverIfNeeded()
+                syncLockStateToPlayer()
             }
             "QUEUE_UPDATE" -> {
                 if (!_uiState.value.isConnected) return
                 lastHostSignalElapsedMs = SystemClock.elapsedRealtime()
                 _uiState.update { it.copy(allowParticipantControl = env.allowParticipantControl) }
+                syncLockStateToPlayer()
                 applyRemoteOnlineSynced(env, includeQueue = true)
             }
             "SYNC_STATE" -> {
                 if (!_uiState.value.isConnected) return
                 lastHostSignalElapsedMs = SystemClock.elapsedRealtime()
                 _uiState.update { it.copy(allowParticipantControl = env.allowParticipantControl) }
+                syncLockStateToPlayer()
                 applyRemoteOnlineSynced(env, includeQueue = false)
             }
             "MEMBERS" -> if (_uiState.value.isConnected) {
@@ -1479,39 +1563,26 @@ class SocialSyncCoordinator @Inject constructor(
             return
         }
         guestControlObserverJob = scope.launch {
-            var prevTrackId: String? = playbackCoordinator.uiState.value.currentTrack?.id
-            var prevQueueIds: List<String> = playbackCoordinator.uiState.value.queue.map { it.id }
-            var prevPlaying: Boolean = playbackCoordinator.uiState.value.isPlaying
-            var prevIndex: Int = playbackCoordinator.uiState.value.currentIndex
-
-            while (isActive && _uiState.value.role == SyncRole.GUEST && _uiState.value.allowParticipantControl) {
-                val p = playbackCoordinator.uiState.value
-                val now = System.currentTimeMillis()
-                val currIds = p.queue.map { it.id }
-                val currTrackId = p.currentTrack?.id
-
-                if (now > suppressGuestControlUntilMs) {
-                    val queueChanged = currIds != prevQueueIds && currIds.isNotEmpty()
-                    val trackOrPlayChanged = currTrackId != prevTrackId ||
-                        p.isPlaying != prevPlaying ||
-                        p.currentIndex != prevIndex
-
-                    if (queueChanged || trackOrPlayChanged) {
-                        val (windowQueue, windowIdx) = SyncJson.fitQueueWindow(p.queue, p.currentIndex)
-                        sendGuestControlPacket(
-                            includeQueue = queueChanged,
-                            queue = windowQueue,
-                            index = windowIdx,
-                            positionMs = p.positionMs,
-                            isPlaying = p.isPlaying
-                        )
-                    }
+            var lastSeenSeq = playbackCoordinator.userMutation.value.seq
+            playbackCoordinator.userMutation.collect { mutation ->
+                if (mutation.seq <= lastSeenSeq) return@collect
+                lastSeenSeq = mutation.seq
+                val current = _uiState.value
+                if (current.role != SyncRole.GUEST || !current.isConnected || !current.allowParticipantControl) {
+                    return@collect
                 }
-                prevTrackId = currTrackId
-                prevQueueIds = currIds
-                prevPlaying = p.isPlaying
-                prevIndex = p.currentIndex
-                delay(450L)
+                val p = playbackCoordinator.uiState.value
+                val (liveIdx, livePos, livePlay) = playbackCoordinator.liveControlSnapshot()
+                val activeTrack = p.queue.getOrNull(liveIdx) ?: p.currentTrack
+                val (windowQueue, windowIdx) = SyncJson.fitQueueWindow(p.queue, liveIdx, maxTracks = 8)
+                sendGuestControlPacket(
+                    includeQueue = mutation.queueChanged,
+                    queue = windowQueue,
+                    activeTrack = activeTrack,
+                    index = if (mutation.queueChanged) windowIdx else liveIdx,
+                    positionMs = livePos,
+                    isPlaying = livePlay
+                )
             }
         }
     }
@@ -1519,21 +1590,22 @@ class SocialSyncCoordinator @Inject constructor(
     private fun sendGuestControlPacket(
         includeQueue: Boolean,
         queue: List<Track>,
+        activeTrack: Track?,
         index: Int,
         positionMs: Long,
         isPlaying: Boolean
     ) {
         val state = _uiState.value
         if (state.role != SyncRole.GUEST || !state.isConnected || !state.allowParticipantControl) return
-        suppressGuestControlUntilMs = System.currentTimeMillis() + 1_800L
         sendRoomEnvelope(
             SyncEnvelope(
                 type = "CLIENT_CONTROL",
                 senderId = localSenderId,
-                hostName = state.hostName.ifBlank { defaultDeviceName() },
+                hostName = myDisplayLabel(),
                 pin = state.pairingPin,
                 roomCode = state.roomCode,
                 queue = if (includeQueue) queue else emptyList(),
+                activeTrack = activeTrack,
                 currentIndex = index,
                 positionMs = positionMs,
                 isPlaying = isPlaying,
@@ -1549,21 +1621,44 @@ class SocialSyncCoordinator @Inject constructor(
         if (env.serverNowMs > 0L) {
             lastAppliedSyncServerMs = env.serverNowMs
         }
-        suppressGuestControlUntilMs = System.currentTimeMillis() + 2_200L
         scope.launch {
-            val sanitizedQueue: List<Track>? = if (includeQueue && env.queue.isNotEmpty()) {
-                env.queue.map { track ->
-                    if (track.sourceType == AudioSourceType.LOCAL) {
-                        bridgeLocalTrackToOnline(track)
-                    } else {
-                        track
+            val hostTrack = env.activeTrack
+            val currentPlayerState = playbackCoordinator.uiState.value
+            val currentPlayerQueueIds = currentPlayerState.queue.map { it.id }.toSet()
+            val needsTrackRecoveryQueue = !includeQueue &&
+                hostTrack != null &&
+                hostTrack.id !in currentPlayerQueueIds
+
+            val rawQueueToApply: List<Track>? = when {
+                includeQueue && env.queue.isNotEmpty() -> env.queue
+                needsTrackRecoveryQueue && hostTrack != null -> {
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    if (nowElapsed - lastSyncQueueReqAtElapsedMs >= 1_800L) {
+                        lastSyncQueueReqAtElapsedMs = nowElapsed
+                        sendRoomEnvelope(
+                            SyncEnvelope(
+                                type = "SYNC_REQ",
+                                senderId = localSenderId,
+                                pin = _uiState.value.pairingPin
+                            )
+                        )
                     }
+                    listOf(hostTrack)
                 }
-            } else {
-                null
+                else -> null
             }
+
+            val sanitizedQueue: List<Track>? = rawQueueToApply?.map { track ->
+                if (track.sourceType == AudioSourceType.LOCAL) {
+                    bridgeLocalTrackToOnline(track)
+                } else {
+                    track
+                }
+            }
+            val expectedTrack = sanitizedQueue?.firstOrNull { it.id == hostTrack?.id }
+                ?: if (hostTrack?.sourceType == AudioSourceType.LOCAL) bridgeLocalTrackToOnline(hostTrack) else hostTrack
+
             mainScope.launch {
-                suppressGuestControlUntilMs = System.currentTimeMillis() + 2_000L
                 val liveLocalPos = playbackCoordinator.currentLivePositionMs()
                 val currentSpeed = playbackCoordinator.currentPlaybackSpeed()
                 val drift = SyncDriftCalculator.evaluate(
@@ -1580,11 +1675,12 @@ class SocialSyncCoordinator @Inject constructor(
                 _uiState.update { it.copy(estimatedDriftMs = drift.driftMs) }
                 playbackCoordinator.applyRemoteSyncState(
                     queue = sanitizedQueue,
-                    index = env.currentIndex,
+                    index = if (needsTrackRecoveryQueue) 0 else env.currentIndex,
                     positionMs = drift.targetPositionMs,
                     shouldPlay = env.isPlaying,
                     speedHint = drift.recommendedSpeed,
-                    allowHardSeek = calibrationReady
+                    allowHardSeek = calibrationReady,
+                    expectedTrackId = expectedTrack?.id
                 )
             }
         }
@@ -1920,6 +2016,7 @@ class SocialSyncCoordinator @Inject constructor(
                             hostHandle = fromHandle,
                             hostDisplayName = env.fromDisplayName.ifBlank { "@$fromHandle" },
                             pin = env.pin,
+                            inviteToken = env.inviteToken,
                             trackTitle = env.trackTitle,
                             trackArtist = env.trackArtist,
                             receivedAtMs = env.sentAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()

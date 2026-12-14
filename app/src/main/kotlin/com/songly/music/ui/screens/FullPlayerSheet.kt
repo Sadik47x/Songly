@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -147,6 +148,8 @@ fun FullPlayerSheet(
     friends: List<FriendRecord> = emptyList(),
     partyPin: String = "",
     isInParty: Boolean = false,
+    isPartyControlLocked: Boolean = false,
+    partyHostName: String = "",
     onInviteFriend: (String) -> Unit = {},
     onStartHostPartyForShare: () -> String = { "" },
     onOpenPartyRoom: () -> Unit = {},
@@ -415,13 +418,18 @@ fun FullPlayerSheet(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = if (playbackState.isRadioActive) {
-                                            "Up Next • Hold or drag ≡ to reorder"
-                                        } else {
-                                            "Up Next • Hold or drag ≡ to reorder"
+                                        text = when {
+                                            isPartyControlLocked -> "🔒 On ${partyHostName.ifBlank { "Host" }}'s Party • Host Controls Playback"
+                                            playbackState.isRadioActive -> "Up Next • Hold or drag ≡ to reorder"
+                                            else -> "Up Next • Hold or drag ≡ to reorder"
                                         },
                                         style = MaterialTheme.typography.labelLarge,
-                                        color = Color.White.copy(alpha = 0.72f)
+                                        color = if (isPartyControlLocked) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            Color.White.copy(alpha = 0.72f)
+                                        },
+                                        modifier = Modifier.weight(1f)
                                     )
                                     Text(
                                         text = "${playbackState.queue.size} tracks",
@@ -460,41 +468,9 @@ fun FullPlayerSheet(
                                                 else -> Color.Transparent
                                             }
                                         )
-                                        .pointerInput(stableKey, playbackState.queue.size) {
-                                            detectDragGesturesAfterLongPress(
-                                                onDragStart = {
-                                                    val latestIdx = stableKeys.indexOf(stableKey)
-                                                    if (latestIdx >= 0) {
-                                                        draggingIdx = latestIdx
-                                                        dragDeltaY = 0f
-                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    }
-                                                },
-                                                onDrag = { change, dragAmount ->
-                                                    change.consume()
-                                                    stepDrag(dragAmount.y)
-                                                },
-                                                onDragEnd = {
-                                                    draggingIdx = null
-                                                    dragDeltaY = 0f
-                                                },
-                                                onDragCancel = {
-                                                    draggingIdx = null
-                                                    dragDeltaY = 0f
-                                                }
-                                            )
-                                        }
-                                        .clickable {
-                                            if (draggingIdx == null) onSelectQueueIndex(idx)
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(34.dp)
-                                            .pointerInput(stableKey, playbackState.queue.size) {
-                                                detectDragGestures(
+                                        .then(
+                                            if (isPartyControlLocked) Modifier else Modifier.pointerInput(stableKey, playbackState.queue.size) {
+                                                detectDragGesturesAfterLongPress(
                                                     onDragStart = {
                                                         val latestIdx = stableKeys.indexOf(stableKey)
                                                         if (latestIdx >= 0) {
@@ -516,15 +492,51 @@ fun FullPlayerSheet(
                                                         dragDeltaY = 0f
                                                     }
                                                 )
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.DragHandle,
-                                            contentDescription = "Reorder track",
-                                            tint = if (isDragging) Color.White else Color.White.copy(alpha = 0.45f),
-                                            modifier = Modifier.size(20.dp)
+                                            }
                                         )
+                                        .clickable(enabled = !isPartyControlLocked) {
+                                            if (draggingIdx == null) onSelectQueueIndex(idx)
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (!isPartyControlLocked) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .pointerInput(stableKey, playbackState.queue.size) {
+                                                    detectDragGestures(
+                                                        onDragStart = {
+                                                            val latestIdx = stableKeys.indexOf(stableKey)
+                                                            if (latestIdx >= 0) {
+                                                                draggingIdx = latestIdx
+                                                                dragDeltaY = 0f
+                                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                            }
+                                                        },
+                                                        onDrag = { change, dragAmount ->
+                                                            change.consume()
+                                                            stepDrag(dragAmount.y)
+                                                        },
+                                                        onDragEnd = {
+                                                            draggingIdx = null
+                                                            dragDeltaY = 0f
+                                                        },
+                                                        onDragCancel = {
+                                                            draggingIdx = null
+                                                            dragDeltaY = 0f
+                                                        }
+                                                    )
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.DragHandle,
+                                                contentDescription = "Reorder track",
+                                                tint = if (isDragging) Color.White else Color.White.copy(alpha = 0.45f),
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
                                     }
                                     ArtworkCover(
                                         artworkUrl = qTrack.artworkUrl,
@@ -552,12 +564,14 @@ fun FullPlayerSheet(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    IconButton(onClick = { onRemoveFromQueue(idx) }) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Close,
-                                            contentDescription = "Remove from queue",
-                                            tint = Color.White.copy(alpha = 0.65f)
-                                        )
+                                    if (!isPartyControlLocked) {
+                                        IconButton(onClick = { onRemoveFromQueue(idx) }) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Remove from queue",
+                                                tint = Color.White.copy(alpha = 0.65f)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -591,7 +605,7 @@ fun FullPlayerSheet(
                             lyricsState = lyricsState,
                             positionMs = playbackState.positionMs,
                             liquidGlass = liquidGlass,
-                            onSeekTo = onSeekTo,
+                            onSeekTo = { ms -> if (!isPartyControlLocked) onSeekTo(ms) },
                             onRefresh = onRefreshLyrics,
                             onTranslate = onTranslateLyrics,
                             onAdjustOffset = onAdjustLyricsOffset,
@@ -717,20 +731,71 @@ fun FullPlayerSheet(
                 }
             }
 
+            if (isInParty) {
+                Spacer(Modifier.height(8.dp))
+                Surface(
+                    onClick = onOpenPartyRoom,
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (isPartyControlLocked) {
+                        Color.White.copy(alpha = 0.11f)
+                    } else {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (isPartyControlLocked) Color.White.copy(alpha = 0.22f)
+                        else MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = if (isPartyControlLocked) Color.White else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = if (isPartyControlLocked) {
+                                "You are on ${partyHostName.ifBlank { "Host" }}'s Party • Controls Locked"
+                            } else {
+                                "Shared Party Sync Active • Tap to open"
+                            },
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
             Spacer(Modifier.height(10.dp))
 
             Slider(
                 value = sliderFraction,
-                onValueChange = { scrubbingPosition = it },
+                enabled = !isPartyControlLocked,
+                onValueChange = { if (!isPartyControlLocked) scrubbingPosition = it },
                 onValueChangeFinished = {
-                    val target = (scrubbingPosition * durationMs).toLong()
-                    scrubbingPosition = -1f
-                    onSeekTo(target)
+                    if (!isPartyControlLocked) {
+                        val target = (scrubbingPosition * durationMs).toLong()
+                        scrubbingPosition = -1f
+                        onSeekTo(target)
+                    } else {
+                        scrubbingPosition = -1f
+                    }
                 },
                 colors = SliderDefaults.colors(
                     thumbColor = Color.White,
                     activeTrackColor = MaterialTheme.colorScheme.primary,
-                    inactiveTrackColor = Color.White.copy(alpha = 0.2f)
+                    inactiveTrackColor = Color.White.copy(alpha = 0.2f),
+                    disabledThumbColor = Color.White.copy(alpha = 0.45f),
+                    disabledActiveTrackColor = Color.White.copy(alpha = 0.35f)
                 ),
                 modifier = Modifier.fillMaxWidth()
             )
@@ -766,18 +831,26 @@ fun FullPlayerSheet(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onToggleShuffle) {
+                IconButton(onClick = onToggleShuffle, enabled = !isPartyControlLocked) {
                     Icon(
                         imageVector = Icons.Rounded.Shuffle,
                         contentDescription = "Shuffle",
-                        tint = if (playbackState.shuffleEnabled) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.7f)
+                        tint = when {
+                            isPartyControlLocked -> Color.White.copy(alpha = 0.28f)
+                            playbackState.shuffleEnabled -> MaterialTheme.colorScheme.primary
+                            else -> Color.White.copy(alpha = 0.7f)
+                        }
                     )
                 }
-                IconButton(onClick = onSkipPrevious, modifier = Modifier.size(52.dp)) {
+                IconButton(
+                    onClick = onSkipPrevious,
+                    enabled = !isPartyControlLocked,
+                    modifier = Modifier.size(52.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.SkipPrevious,
                         contentDescription = "Previous",
-                        tint = Color.White,
+                        tint = if (isPartyControlLocked) Color.White.copy(alpha = 0.3f) else Color.White,
                         modifier = Modifier.size(36.dp)
                     )
                 }
@@ -785,18 +858,26 @@ fun FullPlayerSheet(
                     modifier = Modifier
                         .size(72.dp)
                         .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primary)
-                        .clickable(onClick = onTogglePlayPause),
+                        .background(
+                            if (isPartyControlLocked) Color.White.copy(alpha = 0.16f)
+                            else MaterialTheme.colorScheme.primary
+                        )
+                        .clickable(enabled = !isPartyControlLocked, onClick = onTogglePlayPause),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (playbackState.isBuffering) {
-                        CircularProgressIndicator(
+                    when {
+                        isPartyControlLocked -> Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = "Controls locked by Host",
+                            tint = Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(30.dp)
+                        )
+                        playbackState.isBuffering -> CircularProgressIndicator(
                             color = Color.White,
                             strokeWidth = 3.dp,
                             modifier = Modifier.size(30.dp)
                         )
-                    } else {
-                        Icon(
+                        else -> Icon(
                             imageVector = if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = "Play or Pause",
                             tint = Color.White,
@@ -804,15 +885,19 @@ fun FullPlayerSheet(
                         )
                     }
                 }
-                IconButton(onClick = onSkipNext, modifier = Modifier.size(52.dp)) {
+                IconButton(
+                    onClick = onSkipNext,
+                    enabled = !isPartyControlLocked,
+                    modifier = Modifier.size(52.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.SkipNext,
                         contentDescription = "Next",
-                        tint = Color.White,
+                        tint = if (isPartyControlLocked) Color.White.copy(alpha = 0.3f) else Color.White,
                         modifier = Modifier.size(36.dp)
                     )
                 }
-                IconButton(onClick = onCycleRepeat) {
+                IconButton(onClick = onCycleRepeat, enabled = !isPartyControlLocked) {
                     val icon = if (playbackState.repeatMode == RepeatMode.ONE) {
                         Icons.Rounded.RepeatOne
                     } else {
@@ -821,10 +906,10 @@ fun FullPlayerSheet(
                     Icon(
                         imageVector = icon,
                         contentDescription = "Repeat mode",
-                        tint = if (playbackState.repeatMode != RepeatMode.OFF) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            Color.White.copy(alpha = 0.7f)
+                        tint = when {
+                            isPartyControlLocked -> Color.White.copy(alpha = 0.28f)
+                            playbackState.repeatMode != RepeatMode.OFF -> MaterialTheme.colorScheme.primary
+                            else -> Color.White.copy(alpha = 0.7f)
                         }
                     )
                 }

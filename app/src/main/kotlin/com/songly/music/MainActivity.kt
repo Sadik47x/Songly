@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -228,6 +229,23 @@ private fun SonglyRoot(
     val libraryState by libraryVm.uiState.collectAsStateWithLifecycle()
     val playlists by playbackVm.playlists.collectAsStateWithLifecycle()
     val socialState by socialVm.syncState.collectAsStateWithLifecycle()
+    val appContext = LocalContext.current
+    val isPartyHostOnlyLocked = socialState.role == SyncRole.GUEST &&
+        socialState.isConnected &&
+        !socialState.allowParticipantControl
+    val lockedHostLabel = socialState.hostName.ifBlank { "Host" }
+
+    fun guardPartyPlaybackLock(action: () -> Unit) {
+        if (isPartyHostOnlyLocked) {
+            Toast.makeText(
+                appContext,
+                "You are on $lockedHostLabel's Party (Host Only) — leave party to play solo",
+                Toast.LENGTH_SHORT
+            ).show()
+        } else {
+            action()
+        }
+    }
 
     val accentColor = rememberArtworkAccentColor(
         artworkUrl = playbackState.currentTrack?.artworkUrl,
@@ -249,7 +267,6 @@ private fun SonglyRoot(
     var playlistTargetTrack by remember { mutableStateOf<Track?>(null) }
     val shouldShowWelcome by settingsVm.shouldShowWelcome.collectAsStateWithLifecycle()
     var welcomeDismissedThisSession by rememberSaveable { mutableStateOf(false) }
-    val appContext = LocalContext.current
     val shouldPromptNotification by settingsVm.shouldPromptNotification.collectAsStateWithLifecycle()
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -359,9 +376,9 @@ private fun SonglyRoot(
                         onOpenSocial = { navController.navigate(ROUTE_SOCIAL) },
                         onOpenAudioLab = { navController.navigate(ROUTE_AUDIO_LAB) },
                         onOpenSettings = { navController.navigate(ROUTE_SETTINGS) },
-                        onPlayRadio = playbackVm::playRadio,
-                        onPlayQueue = playbackVm::playQueue,
-                        onPlayNext = playbackVm::playNext,
+                        onPlayRadio = { track -> guardPartyPlaybackLock { playbackVm.playRadio(track) } },
+                        onPlayQueue = { tracks, idx -> guardPartyPlaybackLock { playbackVm.playQueue(tracks, idx) } },
+                        onPlayNext = { track -> guardPartyPlaybackLock { playbackVm.playNext(track) } },
                         onAddToPlaylist = { playlistTargetTrack = it },
                         onDownloadTrack = playbackVm::downloadTrack,
                         onRemoveDownload = playbackVm::removeDownload
@@ -374,10 +391,10 @@ private fun SonglyRoot(
                         playbackState = playbackState,
                         lyricsState = lyricsState,
                         downloads = downloads,
-                        onPlayTrackInFlow = playbackVm::playQueue,
-                        onTogglePlayPause = playbackVm::togglePlayPause,
+                        onPlayTrackInFlow = { tracks, idx -> guardPartyPlaybackLock { playbackVm.playQueue(tracks, idx) } },
+                        onTogglePlayPause = { guardPartyPlaybackLock { playbackVm.togglePlayPause() } },
                         onToggleLike = playbackVm::toggleLikeTrack,
-                        onPlayNext = playbackVm::playNext,
+                        onPlayNext = { track -> guardPartyPlaybackLock { playbackVm.playNext(track) } },
                         onAddToPlaylist = { playlistTargetTrack = it },
                         onDownloadTrack = playbackVm::downloadTrack,
                         onExpandRadio = homeVm::expandFlowRadio,
@@ -397,10 +414,12 @@ private fun SonglyRoot(
                         onClearRecent = searchVm::clearHistory,
                         onFilterSelect = searchVm::onFilterSelected,
                         onPlayRadio = { track ->
-                            searchVm.recordCurrentQuery()
-                            playbackVm.playRadio(track)
+                            guardPartyPlaybackLock {
+                                searchVm.recordCurrentQuery()
+                                playbackVm.playRadio(track)
+                            }
                         },
-                        onPlayNext = playbackVm::playNext,
+                        onPlayNext = { track -> guardPartyPlaybackLock { playbackVm.playNext(track) } },
                         onAddToPlaylist = { playlistTargetTrack = it },
                         onDownloadTrack = playbackVm::downloadTrack,
                         onRemoveDownload = playbackVm::removeDownload
@@ -423,8 +442,8 @@ private fun SonglyRoot(
                         onRenamePlaylist = libraryVm::renamePlaylist,
                         onDeletePlaylist = libraryVm::deletePlaylist,
                         observePlaylistTracks = libraryVm::observePlaylistTracks,
-                        onPlayQueue = playbackVm::playQueue,
-                        onPlayNext = playbackVm::playNext,
+                        onPlayQueue = { tracks, idx -> guardPartyPlaybackLock { playbackVm.playQueue(tracks, idx) } },
+                        onPlayNext = { track -> guardPartyPlaybackLock { playbackVm.playNext(track) } },
                         onAddToPlaylist = { playlistTargetTrack = it },
                         onDownloadTrack = playbackVm::downloadTrack,
                         onRemoveDownload = libraryVm::removeOfflineTrack,
@@ -520,11 +539,13 @@ private fun SonglyRoot(
                         onPromptChange = smartDjVm::onPromptChanged,
                         onGenerateMix = smartDjVm::generateMix,
                         onPlayAutoCutMix = { tracks, cutSec, mixMode ->
-                            playbackVm.playAutoCutMix(tracks, cutSec, mixMode = mixMode)
+                            guardPartyPlaybackLock {
+                                playbackVm.playAutoCutMix(tracks, cutSec, mixMode = mixMode)
+                            }
                         },
-                        onPlayQueue = playbackVm::playQueue,
-                        onPlayRadio = playbackVm::playRadio,
-                        onPlayNext = playbackVm::playNext,
+                        onPlayQueue = { tracks, idx -> guardPartyPlaybackLock { playbackVm.playQueue(tracks, idx) } },
+                        onPlayRadio = { track -> guardPartyPlaybackLock { playbackVm.playRadio(track) } },
+                        onPlayNext = { track -> guardPartyPlaybackLock { playbackVm.playNext(track) } },
                         onAddToPlaylist = { playlistTargetTrack = it },
                         onExcludeTrack = smartDjVm::excludeTrack,
                         onUnexclude = smartDjVm::unexclude,
@@ -540,7 +561,7 @@ private fun SonglyRoot(
                     WrappedScreen(
                         summary = tasteSummary,
                         liquidGlass = settings.liquidGlassEnabled,
-                        onPlayTrack = playbackVm::playRadio,
+                        onPlayTrack = { track -> guardPartyPlaybackLock { playbackVm.playRadio(track) } },
                         onBack = { navController.popBackStack() }
                     )
                 }
@@ -606,7 +627,9 @@ private fun SonglyRoot(
                             onExpand = { playerExpanded = true },
                             onTogglePlayPause = playbackVm::togglePlayPause,
                             onSkipNext = playbackVm::skipNext,
-                            onClose = playbackVm::dismissMiniPlayer
+                            onClose = playbackVm::dismissMiniPlayer,
+                            isPartyControlLocked = isPartyHostOnlyLocked,
+                            partyHostName = lockedHostLabel
                         )
                     }
 
@@ -664,6 +687,8 @@ private fun SonglyRoot(
                     friends = socialState.friends,
                     partyPin = socialState.pairingPin,
                     isInParty = socialState.role != SyncRole.NONE,
+                    isPartyControlLocked = isPartyHostOnlyLocked,
+                    partyHostName = lockedHostLabel,
                     onInviteFriend = socialVm::inviteFriendToParty,
                     onStartHostPartyForShare = socialVm::startOwnPartyFromCurrent,
                     onOpenPartyRoom = {

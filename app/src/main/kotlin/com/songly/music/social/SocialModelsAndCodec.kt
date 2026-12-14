@@ -46,6 +46,7 @@ data class IncomingPartyInvite(
     val hostHandle: String,
     val hostDisplayName: String,
     val pin: String,
+    val inviteToken: String = "",
     val trackTitle: String = "",
     val trackArtist: String = "",
     val receivedAtMs: Long
@@ -71,6 +72,7 @@ data class SocialInboxEnvelope(
     val senderPubKeyB64: String = "",
     val signatureB64: String = "",
     val pin: String = "",
+    val inviteToken: String = "",
     val trackTitle: String = "",
     val trackArtist: String = "",
     val sentAtMs: Long = 0L
