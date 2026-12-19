@@ -32,6 +32,9 @@ interface MusicSource {
     /** Fetch home / discovery shelves for this source. */
     suspend fun getHomeSections(): Result<List<HomeSection>> = Result.success(emptyList())
 
+    /** Fetch home / discovery shelves tailored to an explicit ISO country code (e.g. IN, US, GLOBAL). */
+    suspend fun getHomeSections(regionCode: String?): Result<List<HomeSection>> = getHomeSections()
+
     /** Resolve a directly playable audio stream for [track]. */
     suspend fun resolveStream(track: Track): Result<StreamInfo>
 

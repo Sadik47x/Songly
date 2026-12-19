@@ -3,6 +3,7 @@ package com.songly.music.source.innertube
 import com.songly.music.core.database.UserPreferencesRepository
 import com.songly.music.core.model.AudioQualityTier
 import com.songly.music.core.model.AudioSourceType
+import com.songly.music.core.model.ChartRegions
 import com.songly.music.core.model.HomeSection
 import com.songly.music.core.model.StreamInfo
 import com.songly.music.core.model.Track
@@ -29,6 +30,7 @@ import kotlinx.serialization.json.add
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
@@ -93,7 +95,10 @@ class InnerTubeMusicSource @Inject constructor(
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@coroutineScope Result.success(SmartSearchOutput())
 
-        // Fetch unfiltered (Top Result card + DidYouMean + Videos/Lyrics) and filtered Songs concurrently.
+        val words = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
+        val looksLikeLyricOrMultiWord = words.size >= 2
+
+        // Fetch unfiltered (Top Result + DidYouMean), Songs-filtered official audio, iTunes official fuzzy/lyric index, and "<lyric> song" boost concurrently.
         val generalDeferred = async {
             client.post(
                 endpoint = "search",
@@ -108,42 +113,121 @@ class InnerTubeMusicSource @Inject constructor(
                 profile = InnerTubeClientProfile.WEB_REMIX
             ) {
                 put("query", trimmed)
-                put("params", "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D")
+                put("params", SONGS_SEARCH_PARAMS)
             }.map { root -> InnerTubeParsers.parseSearchResponse(root, limit) }
         }
+        val itunesDeferred = if (looksLikeLyricOrMultiWord) {
+            async {
+                withTimeoutOrNull(1_800L) { fetchItunesOfficialMatches(trimmed, limit = 5) }.orEmpty()
+            }
+        } else null
+        val lyricSongDeferred = if (words.size >= 3 && !trimmed.contains("song", ignoreCase = true)) {
+            async {
+                withTimeoutOrNull(2_400L) {
+                    client.post(
+                        endpoint = "search",
+                        profile = InnerTubeClientProfile.WEB_REMIX
+                    ) {
+                        put("query", "$trimmed song")
+                        put("params", SONGS_SEARCH_PARAMS)
+                    }.getOrNull()?.let { InnerTubeParsers.parseSearchResponse(it, 10) }
+                }
+            }
+        } else null
 
         val generalRes = generalDeferred.await()
         val songsRes = songsDeferred.await()
         val generalParsed = generalRes.getOrNull()
         val songsParsed = songsRes.getOrNull()
+        val itunesMatches = itunesDeferred?.await().orEmpty()
+        val lyricParsed = lyricSongDeferred?.await()
 
         val didYouMean = generalParsed?.didYouMeanQuery ?: songsParsed?.didYouMeanQuery
 
         val merged = buildList {
+            // 1. Official typo correction from YouTube / showingResultsFor -> always run in clean Songs mode
+            if (!didYouMean.isNullOrBlank() && !didYouMean.equals(trimmed, ignoreCase = true)) {
+                val repaired = withTimeoutOrNull(2_200L) {
+                    client.post(
+                        endpoint = "search",
+                        profile = InnerTubeClientProfile.WEB_REMIX
+                    ) {
+                        put("query", didYouMean)
+                        put("params", SONGS_SEARCH_PARAMS)
+                    }.getOrNull()?.let { InnerTubeParsers.parseSearchResponse(it, limit) }
+                }
+                repaired?.tracks?.let(::addAll)
+            }
+
+            // 2. Clean official songs from lyric/typo index (e.g. "hum tere bin ab reh nahi sakte" -> "Tum Hi Ho - Arijit Singh")
+            if (itunesMatches.isNotEmpty()) {
+                val lead = itunesMatches.first()
+                val alreadyTop = songsParsed?.tracks.orEmpty().take(3).any { cand ->
+                    cand.title.contains(lead.title.substringBefore("(").trim(), ignoreCase = true)
+                }
+                if (!alreadyTop) {
+                    val resolvedYt = withTimeoutOrNull(1_800L) {
+                        client.post(
+                            endpoint = "search",
+                            profile = InnerTubeClientProfile.WEB_REMIX
+                        ) {
+                            put("query", "${lead.title} ${lead.artist}")
+                            put("params", SONGS_SEARCH_PARAMS)
+                        }.getOrNull()?.let { InnerTubeParsers.parseSearchResponse(it, 4) }
+                    }
+                    resolvedYt?.tracks?.let(::addAll)
+                }
+            }
+
+            // 3. Multi-word lyric "+ song" Songs-filter matches (clean studio songs above cover/status videos)
+            lyricParsed?.tracks?.let(::addAll)
+
+            // 4. Native YouTube Music Songs & General Top Result
             generalParsed?.tracks?.firstOrNull()?.let(::add)
             songsParsed?.tracks?.let(::addAll)
             generalParsed?.tracks?.let(::addAll)
-        }.distinctBy { it.id }.toMutableList()
 
-        // Only run a slower repair roundtrip when initial searches actually returned sparse hits (< 4)
-        if (merged.size < 4 && !didYouMean.equals(trimmed, ignoreCase = true)) {
-            val repairQuery = didYouMean ?: getSearchSuggestions(trimmed).firstOrNull { !it.equals(trimmed, true) }
+            // 5. Virtual match tracks from iTunes if YouTube had fewer clean matches
+            if (itunesMatches.isNotEmpty()) {
+                addAll(itunesMatches)
+            }
+        }.distinctBy { it.normalizedKey }.toMutableList()
+
+        // 6. Last-resort rescue via LRCLib lyrics index or Search Suggestions if still sparse (< 4)
+        if (merged.size < 4) {
+            val lrcCandidate = if (words.size >= 2) {
+                withTimeoutOrNull(1_500L) { fetchLrcLibTopMatch(trimmed) }
+            } else null
+            val repairQuery = lrcCandidate
+                ?: didYouMean?.takeUnless { it.equals(trimmed, ignoreCase = true) }
+                ?: getSearchSuggestions(trimmed).firstOrNull { !it.equals(trimmed, true) }
+
             if (!repairQuery.isNullOrBlank()) {
-                val repaired = client.post(
-                    endpoint = "search",
-                    profile = InnerTubeClientProfile.WEB_REMIX
-                ) {
-                    put("query", repairQuery)
-                }.getOrNull()?.let { root -> InnerTubeParsers.parseSearchResponse(root, limit) }
+                val repaired = withTimeoutOrNull(2_000L) {
+                    client.post(
+                        endpoint = "search",
+                        profile = InnerTubeClientProfile.WEB_REMIX
+                    ) {
+                        put("query", repairQuery)
+                        put("params", SONGS_SEARCH_PARAMS)
+                    }.getOrNull()?.let { InnerTubeParsers.parseSearchResponse(it, limit) }
+                }
                 repaired?.tracks?.let { extra ->
-                    merged.addAll(0, extra.take(4))
+                    merged.addAll(0, extra.take(6))
                 }
             }
         }
 
-        val finalList = merged.distinctBy { it.id }.take(limit)
+        val finalList = merged.distinctBy { it.normalizedKey }.take(limit)
         if (finalList.isNotEmpty()) {
-            Result.success(SmartSearchOutput(tracks = finalList, didYouMeanQuery = didYouMean))
+            Result.success(
+                SmartSearchOutput(
+                    tracks = finalList,
+                    didYouMeanQuery = didYouMean ?: itunesMatches.firstOrNull()?.title?.takeIf {
+                        !trimmed.contains(it.substringBefore("(").trim(), ignoreCase = true)
+                    }
+                )
+            )
         } else {
             songsRes.exceptionOrNull()?.let { Result.failure(it) }
                 ?: generalRes.exceptionOrNull()?.let { Result.failure(it) }
@@ -151,17 +235,73 @@ class InnerTubeMusicSource @Inject constructor(
         }
     }
 
-    override suspend fun getHomeSections(): Result<List<HomeSection>> = coroutineScope {
-        val regionCode = Locale.getDefault().country.ifBlank { "IN" }
+    private suspend fun fetchItunesOfficialMatches(query: String, limit: Int): List<Track> {
+        val enc = URLEncoder.encode(query, "UTF-8")
+        val url = "https://itunes.apple.com/search?term=$enc&entity=song&limit=$limit"
+        val root = client.getJson(url).getOrNull() as? JsonObject ?: return emptyList()
+        val results = root["results"] as? JsonArray ?: return emptyList()
+        return results.mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val trackId = obj["trackId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            val title = obj["trackName"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            val artist = obj["artistName"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            val album = obj["collectionName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val art = obj["artworkUrl100"]?.jsonPrimitive?.contentOrNull
+                ?.replace("100x100bb", "600x600bb")
+            Track(
+                id = "match_it_$trackId",
+                title = title,
+                artist = artist,
+                album = album,
+                durationMs = 0L,
+                artworkUrl = art,
+                sourceType = AudioSourceType.YOUTUBE_MUSIC,
+                sourceUri = "songly://match/it_$trackId"
+            )
+        }.distinctBy { it.normalizedKey }
+    }
 
+    private suspend fun fetchLrcLibTopMatch(query: String): String? {
+        val enc = URLEncoder.encode(query, "UTF-8")
+        val arr = client.getJson("https://lrclib.net/api/search?q=$enc").getOrNull() as? JsonArray
+            ?: return null
+        val first = arr.firstOrNull() as? JsonObject ?: return null
+        val track = first["trackName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val artist = first["artistName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        return listOf(track, artist).filter { it.isNotBlank() }.joinToString(" ").ifBlank { null }
+    }
+
+    override suspend fun getHomeSections(): Result<List<HomeSection>> =
+        getHomeSections(regionCode = null)
+
+    override suspend fun getHomeSections(regionCode: String?): Result<List<HomeSection>> = coroutineScope {
+        val effectiveCode = ChartRegions.resolveEffectiveCode(
+            savedCode = regionCode.orEmpty(),
+            deviceCountry = Locale.getDefault().country
+        )
+        val regionMeta = ChartRegions.find(effectiveCode)
+        val ytGl = if (effectiveCode == ChartRegions.GLOBAL_CODE) "US" else effectiveCode
+
+        // 1) Real daily-updated Top 50 Streaming Songs (Apple Music RSS)
+        val appleTop50Deferred = async {
+            withTimeoutOrNull(4_500L) {
+                fetchAppleTop50(effectiveCode, regionMeta.displayName)
+            }.orEmpty()
+        }
+
+        // 2) Country-aware YouTube Music charts (used for Trending 20 outside IN and full BD fallback)
         val chartsDeferred = async {
             val chartBrowse = client.post(
                 endpoint = "browse",
-                profile = InnerTubeClientProfile.WEB_REMIX
+                profile = InnerTubeClientProfile.WEB_REMIX,
+                glOverride = ytGl
             ) {
                 put("browseId", "FEmusic_charts")
                 putJsonObject("formData") {
-                    putJsonArray("selectedValues") { add(regionCode) }
+                    putJsonArray("selectedValues") { add(ytGl) }
                 }
             }.getOrNull() ?: return@async emptyList()
 
@@ -178,7 +318,8 @@ class InnerTubeMusicSource @Inject constructor(
                 async {
                     client.post(
                         endpoint = "browse",
-                        profile = InnerTubeClientProfile.WEB_REMIX
+                        profile = InnerTubeClientProfile.WEB_REMIX,
+                        glOverride = ytGl
                     ) {
                         put("browseId", ref.browseId)
                     }.getOrNull()?.let { plRoot ->
@@ -187,14 +328,19 @@ class InnerTubeMusicSource @Inject constructor(
                         else {
                             val isTrending = ref.title.contains("Trending", true)
                             val cleanTitle = when {
-                                isTrending -> "Trending 20 ($regionCode)"
-                                ref.title.contains("Daily", true) || ref.title.contains("Top 100", true) -> "Top 50 Charts ($regionCode)"
+                                isTrending -> "Trending 20 (${regionMeta.displayName})"
+                                ref.title.contains("Daily", true) || ref.title.contains("Top 100", true) ->
+                                    "Top 50 Charts (${regionMeta.displayName})"
                                 else -> ref.title
                             }
                             HomeSection(
-                                id = "yt_chart_${ref.browseId}",
+                                id = "yt_chart_${effectiveCode}_${ref.browseId}",
                                 title = cleanTitle,
-                                subtitle = if (isTrending) "Updated live • Trending 20" else "Updated live • Top 50",
+                                subtitle = if (isTrending) {
+                                    "Updated live • ${regionMeta.flagEmoji} ${regionMeta.displayName}"
+                                } else {
+                                    "Updated live • ${regionMeta.displayName}"
+                                },
                                 tracks = if (isTrending) tracks.take(20) else tracks.take(50)
                             )
                         }
@@ -206,7 +352,8 @@ class InnerTubeMusicSource @Inject constructor(
         val homeDeferred = async {
             client.post(
                 endpoint = "browse",
-                profile = InnerTubeClientProfile.WEB_REMIX
+                profile = InnerTubeClientProfile.WEB_REMIX,
+                glOverride = ytGl
             ) {
                 put("browseId", "FEmusic_home")
             }.map { root -> InnerTubeParsers.parseHomeSections(root) }
@@ -214,19 +361,36 @@ class InnerTubeMusicSource @Inject constructor(
         val exploreDeferred = async {
             client.post(
                 endpoint = "browse",
-                profile = InnerTubeClientProfile.WEB_REMIX
+                profile = InnerTubeClientProfile.WEB_REMIX,
+                glOverride = ytGl
             ) {
                 put("browseId", "FEmusic_explore")
             }.map { root -> InnerTubeParsers.parseHomeSections(root) }
         }
 
-        val liveCharts = chartsDeferred.await()
+        val appleTop50 = appleTop50Deferred.await()
+        val ytCharts = chartsDeferred.await()
         val homeRes = homeDeferred.await()
         val exploreRes = exploreDeferred.await()
 
         val combined = buildList {
-            // Put real live Top 50 & Trending 20 charts first
-            addAll(liveCharts.sortedByDescending { it.tracks.size })
+            if (appleTop50.isNotEmpty()) {
+                add(
+                    HomeSection(
+                        id = "apple_top50_$effectiveCode",
+                        title = "Top 50 Charts (${regionMeta.displayName})",
+                        subtitle = "Live streaming hits • ${regionMeta.flagEmoji} ${regionMeta.displayName}",
+                        tracks = appleTop50.take(50)
+                    )
+                )
+            }
+            // In India, YT Video charts are skewed toward spam uploads; reserve IN Trending 20 for clean Audio Top Hits.
+            val ytTrending = ytCharts.firstOrNull { it.title.contains("Trending", true) }
+            if (effectiveCode != "IN" && ytTrending != null) {
+                add(ytTrending)
+            } else if (appleTop50.isEmpty()) {
+                addAll(ytCharts.sortedByDescending { it.tracks.size })
+            }
             homeRes.getOrNull()?.let(::addAll)
             exploreRes.getOrNull()?.let(::addAll)
         }.distinctBy { it.title.trim().lowercase() }
@@ -238,6 +402,68 @@ class InnerTubeMusicSource @Inject constructor(
                 ?: homeRes.exceptionOrNull()?.let { Result.failure(it) }
                 ?: Result.success(emptyList())
         }
+    }
+
+    private suspend fun fetchAppleTop50(countryCode: String, regionLabel: String): List<Track> {
+        if (countryCode.equals("BD", ignoreCase = true)) {
+            return emptyList()
+        }
+        if (countryCode.equals(ChartRegions.GLOBAL_CODE, ignoreCase = true)) {
+            return coroutineScope {
+                val markets = listOf("us", "gb", "in", "au")
+                val lists = markets.map { m ->
+                    async { fetchAppleCountryRss(m, 15, "$regionLabel Top 50") }
+                }.map { it.await() }
+                val interleaved = buildList {
+                    val maxLen = lists.maxOfOrNull { it.size } ?: 0
+                    for (idx in 0 until maxLen) {
+                        lists.forEach { lst ->
+                            lst.getOrNull(idx)?.let(::add)
+                        }
+                    }
+                }
+                interleaved.distinctBy { it.normalizedKey }.take(50)
+            }
+        }
+        return fetchAppleCountryRss(countryCode.lowercase(), 50, "$regionLabel Top 50")
+    }
+
+    private suspend fun fetchAppleCountryRss(
+        storefrontCode: String,
+        limit: Int,
+        albumTag: String
+    ): List<Track> {
+        val url = "https://rss.marketingtools.apple.com/api/v2/$storefrontCode/music/most-played/$limit/songs.json"
+        val root = client.getJson(url).getOrNull() as? JsonObject ?: return emptyList()
+        val feed = root["feed"] as? JsonObject ?: return emptyList()
+        val results = feed["results"] as? JsonArray ?: return emptyList()
+
+        return results.mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val songId = obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            val title = obj["name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            val artist = obj["artistName"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            val art100 = obj["artworkUrl100"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val artHiRes = if (art100.contains("100x100")) {
+                art100.replace("100x100", "600x600")
+            } else {
+                art100.ifBlank { null }
+            }
+            val matchId = "${storefrontCode}_$songId"
+            Track(
+                id = "match_$matchId",
+                title = title,
+                artist = artist,
+                album = albumTag,
+                durationMs = 0L,
+                artworkUrl = artHiRes,
+                sourceType = AudioSourceType.YOUTUBE_MUSIC,
+                sourceUri = "songly://match/$matchId"
+            )
+        }.distinctBy { it.normalizedKey }.take(limit)
     }
 
     override suspend fun onStreamRefused(track: Track) {
@@ -396,8 +622,21 @@ class InnerTubeMusicSource @Inject constructor(
     }
 
     override suspend fun getRadioNext(track: Track, limit: Int): Result<List<Track>> {
-        val videoId = track.sourceUri.removePrefix("songly://yt/")
+        var videoId = track.sourceUri.removePrefix("songly://yt/")
             .ifBlank { track.id.removePrefix("yt_") }
+        if (track.sourceUri.startsWith("songly://match/") || !videoId.matches(YOUTUBE_VIDEO_ID_REGEX)) {
+            val seedQuery = listOf(track.title.trim(), track.artist.trim())
+                .filter { it.isNotEmpty() }
+                .joinToString(" ")
+            val matched = if (seedQuery.isNotBlank()) {
+                searchTracks(seedQuery, limit = 3).getOrNull()?.firstOrNull()
+            } else null
+            videoId = matched?.sourceUri?.removePrefix("songly://yt/")
+                ?.ifBlank { matched.id.removePrefix("yt_") }
+                .orEmpty()
+        }
+        if (videoId.isBlank()) return Result.success(emptyList())
+
         return client.post(
             endpoint = "next",
             profile = InnerTubeClientProfile.WEB_REMIX
@@ -408,6 +647,11 @@ class InnerTubeMusicSource @Inject constructor(
         }.map { root ->
             InnerTubeParsers.parseRadioNextTracks(root, limit)
         }
+    }
+
+    private companion object {
+        const val SONGS_SEARCH_PARAMS = "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D"
+        val YOUTUBE_VIDEO_ID_REGEX = Regex("^[a-zA-Z0-9_-]{11}$")
     }
 
     private suspend fun resolveViaPipedFallback(

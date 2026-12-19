@@ -108,31 +108,44 @@ class UniversalPlaybackResolver @Inject constructor(
         }
 
         var chosenStream: StreamInfo? = null
+        val isVirtualMatch = hydrated.sourceUri.startsWith("songly://match/")
 
-        // 3. Optional HQ upgrade waterfall ONLY if user explicitly enabled Mars/Saturn override
-        if (settings.preferHighQualityExtraSources &&
-            hydrated.sourceType == AudioSourceType.YOUTUBE_MUSIC &&
-            hydrated.title.isNotBlank()
-        ) {
-            chosenStream = tryExtraSourcesMatch(hydrated)
-        }
-
-        // 4. Primary source resolution (Jupiter resolves directly via ANDROID_VR OPUS 160k)
-        if (chosenStream == null) {
-            chosenStream = sourceRegistry.getSource(hydrated.sourceType)
-                ?.resolveStream(hydrated)
-                ?.onFailure { Timber.d(it, "Primary source ${hydrated.sourceType} failed for ${hydrated.id}") }
-                ?.getOrNull()
-        }
-
-        // 5. Cross-source rescue fallback (Jupiter is top fallback priority)
-        if (chosenStream == null && hydrated.title.isNotBlank()) {
-            chosenStream = if (hydrated.sourceType != AudioSourceType.YOUTUBE_MUSIC) {
-                sourceRegistry.getSource(AudioSourceType.YOUTUBE_MUSIC)
+        // 3. Virtual matched chart/search tracks resolve cleanly via live Jupiter & extra sources
+        if (isVirtualMatch && hydrated.title.isNotBlank()) {
+            if (settings.preferHighQualityExtraSources) {
+                chosenStream = tryExtraSourcesMatch(hydrated)
+            }
+            if (chosenStream == null) {
+                chosenStream = sourceRegistry.getSource(AudioSourceType.YOUTUBE_MUSIC)
                     ?.matchAndResolveStream(hydrated.title, hydrated.artist, hydrated.durationMs)
-                    ?: tryExtraSourcesMatch(hydrated, exclude = hydrated.sourceType)
-            } else {
-                tryExtraSourcesMatch(hydrated, exclude = AudioSourceType.YOUTUBE_MUSIC)
+                    ?: tryExtraSourcesMatch(hydrated, exclude = AudioSourceType.YOUTUBE_MUSIC)
+            }
+        } else {
+            // 3b. Optional HQ upgrade waterfall ONLY if user explicitly enabled Mars/Saturn override
+            if (settings.preferHighQualityExtraSources &&
+                hydrated.sourceType == AudioSourceType.YOUTUBE_MUSIC &&
+                hydrated.title.isNotBlank()
+            ) {
+                chosenStream = tryExtraSourcesMatch(hydrated)
+            }
+
+            // 4. Primary source resolution (Jupiter resolves directly via ANDROID_VR OPUS 160k)
+            if (chosenStream == null) {
+                chosenStream = sourceRegistry.getSource(hydrated.sourceType)
+                    ?.resolveStream(hydrated)
+                    ?.onFailure { Timber.d(it, "Primary source ${hydrated.sourceType} failed for ${hydrated.id}") }
+                    ?.getOrNull()
+            }
+
+            // 5. Cross-source rescue fallback (Jupiter is top fallback priority)
+            if (chosenStream == null && hydrated.title.isNotBlank()) {
+                chosenStream = if (hydrated.sourceType != AudioSourceType.YOUTUBE_MUSIC) {
+                    sourceRegistry.getSource(AudioSourceType.YOUTUBE_MUSIC)
+                        ?.matchAndResolveStream(hydrated.title, hydrated.artist, hydrated.durationMs)
+                        ?: tryExtraSourcesMatch(hydrated, exclude = hydrated.sourceType)
+                } else {
+                    tryExtraSourcesMatch(hydrated, exclude = AudioSourceType.YOUTUBE_MUSIC)
+                }
             }
         }
 
@@ -176,6 +189,10 @@ class UniversalPlaybackResolver @Inject constructor(
 
         fun inferTrackFromUri(rawUri: String): Track {
             return when {
+                rawUri.startsWith("songly://match/") -> {
+                    val id = rawUri.removePrefix("songly://match/")
+                    Track(id = "match_$id", title = "", artist = "", sourceType = AudioSourceType.YOUTUBE_MUSIC, sourceUri = rawUri)
+                }
                 rawUri.startsWith("songly://yt/") -> {
                     val id = rawUri.removePrefix("songly://yt/")
                     Track(id = "yt_$id", title = "", artist = "", sourceType = AudioSourceType.YOUTUBE_MUSIC, sourceUri = rawUri)

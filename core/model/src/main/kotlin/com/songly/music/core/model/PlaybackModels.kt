@@ -131,3 +131,44 @@ data class DspSettingsSnapshot(
         val EQ_LABELS: List<String> = listOf("32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k")
     }
 }
+
+/**
+ * Selectable chart & trending region for Songly Home discovery.
+ */
+data class ChartRegion(
+    val code: String,
+    val displayName: String,
+    val flagEmoji: String
+)
+
+object ChartRegions {
+    const val AUTO_CODE = "AUTO"
+    const val GLOBAL_CODE = "GLOBAL"
+
+    val ALL: List<ChartRegion> = listOf(
+        ChartRegion(AUTO_CODE, "Auto", "✨"),
+        ChartRegion("IN", "India", "\uD83C\uDDEE\uD83C\uDDF3"),
+        ChartRegion(GLOBAL_CODE, "Global", "\uD83C\uDF0D"),
+        ChartRegion("US", "United States", "\uD83C\uDDFA\uD83C\uDDF8"),
+        ChartRegion("GB", "United Kingdom", "\uD83C\uDDEC\uD83C\uDDE7"),
+        ChartRegion("BD", "Bangladesh", "\uD83C\uDDE7\uD83C\uDDE9"),
+        ChartRegion("PK", "Pakistan", "\uD83C\uDDF5\uD83C\uDDF0"),
+        ChartRegion("CA", "Canada", "\uD83C\uDDE8\uD83C\uDDE6"),
+        ChartRegion("AU", "Australia", "\uD83C\uDDE6\uD83C\uDDFA"),
+        ChartRegion("AE", "UAE", "\uD83C\uDDE6\uD83C\uDDEA"),
+        ChartRegion("DE", "Germany", "\uD83C\uDDE9\uD83C\uDDEA"),
+        ChartRegion("JP", "Japan", "\uD83C\uDDEF\uD83C\uDDF5"),
+        ChartRegion("KR", "South Korea", "\uD83C\uDDF0\uD83C\uDDF7")
+    )
+
+    fun resolveEffectiveCode(savedCode: String, deviceCountry: String): String {
+        val cleaned = savedCode.trim().uppercase()
+        if (cleaned.isNotBlank() && cleaned != AUTO_CODE) return cleaned
+        val dev = deviceCountry.trim().uppercase()
+        return if (dev.length == 2 && ALL.any { it.code == dev }) dev else "IN"
+    }
+
+    fun find(code: String): ChartRegion =
+        ALL.firstOrNull { it.code.equals(code.trim(), ignoreCase = true) }
+            ?: ChartRegion(code.uppercase(), code.uppercase(), "\uD83C\uDFB5")
+}

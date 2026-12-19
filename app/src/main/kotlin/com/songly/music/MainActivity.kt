@@ -218,6 +218,7 @@ private fun SonglyRoot(
     val settings by settingsVm.settings.collectAsStateWithLifecycle()
     val addons by settingsVm.customAddons.collectAsStateWithLifecycle()
     val settingsStatus by settingsVm.statusMessage.collectAsStateWithLifecycle()
+    val isSendingFeedback by settingsVm.isSendingFeedback.collectAsStateWithLifecycle()
     val updateState by settingsVm.updateState.collectAsStateWithLifecycle()
     val playbackState by playbackVm.uiState.collectAsStateWithLifecycle()
     val lyricsState by playbackVm.lyricsState.collectAsStateWithLifecycle()
@@ -370,6 +371,7 @@ private fun SonglyRoot(
                         bottomPadding = contentBottomPadding,
                         onRefresh = homeVm::refresh,
                         onSelectMood = homeVm::selectMood,
+                        onSelectChartCountry = homeVm::selectChartCountry,
                         onOpenFlow = { navController.navigate(SonglyRoute.FLOW.route) },
                         onOpenSmartDj = { navController.navigate(ROUTE_SMART_DJ) },
                         onOpenWrapped = { navController.navigate(ROUTE_WRAPPED) },
@@ -487,7 +489,9 @@ private fun SonglyRoot(
                         onTelemetryEnabledChange = settingsVm::setTelemetryEnabled,
                         onCheckForUpdates = { settingsVm.checkForUpdates(manual = true) },
                         updateStatusText = updateState.statusMessage,
+                        isSendingFeedback = isSendingFeedback,
                         onSendFeedback = settingsVm::sendFeedback,
+                        onShareFeedbackFallback = settingsVm::shareFeedbackFallback,
                         onBuildDiagnosticText = settingsVm::buildDiagnosticText
                     )
                 }

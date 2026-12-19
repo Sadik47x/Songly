@@ -240,4 +240,37 @@ class InnerTubeParsersTest {
         assertEquals("Jaane De", parsed.directTracks[0].title)
         assertEquals("Atif Aslam", parsed.directTracks[0].artist)
     }
+
+    @Test
+    fun `parseSearchResponse extracts full showingResultsFor endpoint query`() {
+        val sample = """
+            {
+              "contents": {
+                "sectionListRenderer": {
+                  "contents": [{
+                    "itemSectionRenderer": {
+                      "contents": [{
+                        "showingResultsForRenderer": {
+                          "correctedQuery": {
+                            "runs": [
+                              { "text": "blinding" },
+                              { "text": " " },
+                              { "text": "lights" }
+                            ]
+                          },
+                          "correctedQueryEndpoint": {
+                            "searchEndpoint": { "query": "blinding lights weekend" }
+                          }
+                        }
+                      }]
+                    }
+                  }]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val parsed = InnerTubeParsers.parseSearchResponse(json.parseToJsonElement(sample), limit = 5)
+        assertEquals("blinding lights weekend", parsed.didYouMeanQuery)
+    }
 }

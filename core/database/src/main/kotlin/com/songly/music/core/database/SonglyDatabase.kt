@@ -142,6 +142,7 @@ data class SonglySettings(
     val discordLogoUrl: String = "",
     val discordFxStyle: String = "WAVE",
     val telemetryEnabled: Boolean = true,
+    val preferredChartCountry: String = "AUTO",
     val welcomeSeenVersion: Int = 0,
     val notifPrompted: Boolean = false
 )
@@ -190,6 +191,7 @@ class UserPreferencesRepository @Inject constructor(
         val DISCORD_LOGO_URL = stringPreferencesKey("discord_logo_url")
         val DISCORD_FX_STYLE = stringPreferencesKey("discord_fx_style")
         val TELEMETRY_ENABLED = booleanPreferencesKey("telemetry_enabled")
+        val CHART_COUNTRY = stringPreferencesKey("preferred_chart_country")
         val WELCOME_SEEN_VERSION = intPreferencesKey("welcome_seen_version")
         val NOTIF_PROMPTED = booleanPreferencesKey("notif_prompted")
     }
@@ -250,6 +252,7 @@ class UserPreferencesRepository @Inject constructor(
             discordLogoUrl = prefs[Keys.DISCORD_LOGO_URL] ?: "",
             discordFxStyle = prefs[Keys.DISCORD_FX_STYLE] ?: "WAVE",
             telemetryEnabled = prefs[Keys.TELEMETRY_ENABLED] ?: true,
+            preferredChartCountry = prefs[Keys.CHART_COUNTRY] ?: "AUTO",
             welcomeSeenVersion = prefs[Keys.WELCOME_SEEN_VERSION] ?: 0,
             notifPrompted = prefs[Keys.NOTIF_PROMPTED] ?: false
         )
@@ -376,6 +379,11 @@ class UserPreferencesRepository @Inject constructor(
 
     suspend fun setTelemetryEnabled(enabled: Boolean) {
         context.userSettingsStore.edit { it[Keys.TELEMETRY_ENABLED] = enabled }
+    }
+
+    suspend fun setPreferredChartCountry(countryCode: String) {
+        val cleaned = countryCode.trim().uppercase().ifBlank { "AUTO" }
+        context.userSettingsStore.edit { it[Keys.CHART_COUNTRY] = cleaned }
     }
 
     suspend fun setWelcomeSeenVersion(versionCode: Int) {

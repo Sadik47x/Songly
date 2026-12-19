@@ -16,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -116,6 +117,72 @@ class DeveloperTelemetry @Inject constructor(
                 diagLines.forEach { appendLine("- $it") }
             }
         }.trim()
+    }
+
+    suspend fun submitFeedbackToCloudflare(
+        category: String,
+        userMessage: String,
+        includeDiagnostics: Boolean = true
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cleaned = userMessage.trim()
+        if (cleaned.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Please enter a short note first."))
+        }
+        val endpoint = BuildConfig.CLOUD_FEEDBACK_URL.trim()
+        if (!endpoint.startsWith("https://")) {
+            return@withContext Result.failure(IllegalStateException("Feedback endpoint unavailable."))
+        }
+
+        val diagLines = if (includeDiagnostics) {
+            synchronized(recentNonFatalNotes) { recentNonFatalNotes.toList() }
+        } else {
+            emptyList()
+        }
+        val fullMessage = buildString {
+            append(cleaned)
+            if (diagLines.isNotEmpty()) {
+                appendLine()
+                appendLine()
+                appendLine("Diagnostics:")
+                diagLines.forEach { appendLine("- $it") }
+            }
+        }.trim().take(2000)
+
+        val payload = JSONObject().apply {
+            put("appId", "songly")
+            put("category", category.trim().lowercase().ifBlank { "general" })
+            put("message", fullMessage)
+            put("appVersion", BuildConfig.VERSION_NAME)
+            put("source", "android-app")
+            put(
+                "deviceInfo",
+                if (includeDiagnostics) {
+                    "Android ${Build.VERSION.RELEASE} • ${Build.BRAND} ${Build.MODEL}".take(80)
+                } else {
+                    "Android ${Build.VERSION.RELEASE}"
+                }
+            )
+        }
+
+        runCatching {
+            val req = Request.Builder()
+                .url(endpoint)
+                .header("Accept", "application/json")
+                .header("User-Agent", "Songly-Android/${BuildConfig.VERSION_NAME}")
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            okHttpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    error("Server returned HTTP ${resp.code}")
+                }
+                val ok = runCatching { JSONObject(raw).optBoolean("ok", false) }.getOrDefault(false)
+                if (!ok) error("Server rejected submission")
+                "Feedback sent! Thank you for helping improve Songly."
+            }
+        }.onFailure {
+            Timber.w(it, "Cloudflare feedback submission failed")
+        }
     }
 
     fun shareFeedback(userMessage: String) {

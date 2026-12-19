@@ -107,10 +107,15 @@ class InnerTubeClient @Inject constructor(
         }
     }
 
-    private fun contextJson(profile: InnerTubeClientProfile, visitorData: String?): JsonObject {
+    private fun contextJson(
+        profile: InnerTubeClientProfile,
+        visitorData: String?,
+        glOverride: String? = null
+    ): JsonObject {
         val locale = Locale.getDefault()
         val hl = locale.language.ifBlank { "en" }
-        val gl = locale.country.ifBlank { "US" }
+        val gl = glOverride?.trim()?.uppercase()?.takeIf { it.length == 2 }
+            ?: locale.country.ifBlank { "US" }
         return buildJsonObject {
             putJsonObject("client") {
                 put("clientName", profile.clientName)
@@ -154,20 +159,22 @@ class InnerTubeClient @Inject constructor(
         endpoint: String,
         profile: InnerTubeClientProfile = InnerTubeClientProfile.WEB_REMIX,
         requireVisitorData: Boolean = false,
+        glOverride: String? = null,
         payloadBuilder: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit
     ): Result<JsonElement> {
         val vd = if (requireVisitorData) ensureVisitorData() else cachedVisitorData
-        return postRaw(endpoint, profile, vd, payloadBuilder)
+        return postRaw(endpoint, profile, vd, glOverride, payloadBuilder)
     }
 
     private suspend fun postRaw(
         endpoint: String,
         profile: InnerTubeClientProfile,
         visitorData: String?,
+        glOverride: String? = null,
         payloadBuilder: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit
     ): Result<JsonElement> = runCatching {
         val body = buildJsonObject {
-            put("context", contextJson(profile, visitorData))
+            put("context", contextJson(profile, visitorData, glOverride))
             payloadBuilder()
         }
         val response = httpClient.post("${profile.baseUrl}/$endpoint?prettyPrint=false") {

@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -96,7 +97,9 @@ fun SettingsScreen(
     onTelemetryEnabledChange: (Boolean) -> Unit,
     onCheckForUpdates: () -> Unit,
     updateStatusText: String?,
-    onSendFeedback: (String) -> Unit,
+    isSendingFeedback: Boolean = false,
+    onSendFeedback: (category: String, message: String, includeDiagnostics: Boolean, onSuccess: () -> Unit) -> Unit,
+    onShareFeedbackFallback: (String) -> Unit,
     onBuildDiagnosticText: (String) -> String
 ) {
     var showAddAddonDialog by remember { mutableStateOf(false) }
@@ -580,45 +583,104 @@ fun SettingsScreen(
     }
 
     if (showFeedbackDialog) {
+        var selectedCategory by remember { mutableStateOf("feature") }
         var feedbackNote by remember { mutableStateOf("") }
+        var includeDiagnostics by remember { mutableStateOf(true) }
         val ctx = LocalContext.current
         AlertDialog(
-            onDismissRequest = { showFeedbackDialog = false },
-            title = { Text("Send Feedback / Report Bug") },
+            onDismissRequest = { if (!isSendingFeedback) showFeedbackDialog = false },
+            title = { Text("Send Feedback to Sadik") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Includes device model, Songly version, and recent non-personal error diagnostics.",
+                        text = "Goes straight to Sadik's Applix inbox — zero email needed.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            "feature" to "Idea",
+                            "bug" to "Bug",
+                            "general" to "Other"
+                        ).forEach { (slug, label) ->
+                            FilterChip(
+                                selected = selectedCategory == slug,
+                                onClick = { if (!isSendingFeedback) selectedCategory = slug },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
                     OutlinedTextField(
                         value = feedbackNote,
                         onValueChange = { feedbackNote = it },
-                        label = { Text("Describe bug or suggestion") },
+                        label = { Text("Write suggestion or bug...") },
                         minLines = 3,
-                        maxLines = 5
+                        maxLines = 5,
+                        enabled = !isSendingFeedback,
+                        modifier = Modifier.fillMaxWidth()
                     )
-                    TextButton(
-                        onClick = {
-                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(
-                                ClipData.newPlainText("Songly Diagnostics", onBuildDiagnosticText(feedbackNote))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !isSendingFeedback) {
+                                includeDiagnostics = !includeDiagnostics
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Include device info & diagnostics",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Text(
+                                text = "Android version & non-personal errors only",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                    ) { Text("Copy Diagnostics") }
+                        Switch(
+                            checked = includeDiagnostics,
+                            onCheckedChange = { if (!isSendingFeedback) includeDiagnostics = it }
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(
+                            enabled = !isSendingFeedback,
+                            onClick = {
+                                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(
+                                    ClipData.newPlainText("Songly Diagnostics", onBuildDiagnosticText(feedbackNote))
+                                )
+                            }
+                        ) { Text("Copy Diagnostics") }
+                        TextButton(
+                            enabled = !isSendingFeedback,
+                            onClick = {
+                                showFeedbackDialog = false
+                                onShareFeedbackFallback(feedbackNote)
+                            }
+                        ) { Text("GitHub / Other") }
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
+                    enabled = feedbackNote.isNotBlank() && !isSendingFeedback,
                     onClick = {
-                        onSendFeedback(feedbackNote)
-                        showFeedbackDialog = false
+                        onSendFeedback(selectedCategory, feedbackNote, includeDiagnostics) {
+                            showFeedbackDialog = false
+                        }
                     }
-                ) { Text("Submit") }
+                ) {
+                    Text(if (isSendingFeedback) "Sending..." else "Send Directly")
+                }
             },
             dismissButton = {
-                TextButton(onClick = { showFeedbackDialog = false }) { Text("Cancel") }
+                TextButton(
+                    enabled = !isSendingFeedback,
+                    onClick = { showFeedbackDialog = false }
+                ) { Text("Cancel") }
             }
         )
     }

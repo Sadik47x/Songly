@@ -34,4 +34,13 @@ class TrackTest {
         assertEquals("0:00", zeroTrack.formattedDuration)
         assertEquals("1:05", shortTrack.formattedDuration)
     }
+
+    @Test
+    fun `chartRegions resolves auto and explicit region codes cleanly`() {
+        assertEquals("IN", ChartRegions.resolveEffectiveCode("AUTO", "in"))
+        assertEquals("IN", ChartRegions.resolveEffectiveCode("", "zz"))
+        assertEquals("US", ChartRegions.resolveEffectiveCode("us", "IN"))
+        assertEquals("GLOBAL", ChartRegions.resolveEffectiveCode("global", "IN"))
+        assertEquals("Bangladesh", ChartRegions.find("BD").displayName)
+    }
 }

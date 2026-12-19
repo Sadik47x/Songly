@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,22 +30,31 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.BarChart
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import com.songly.music.core.model.ChartRegions
 import com.songly.music.core.model.DownloadEntry
 import com.songly.music.core.model.HomeSection
 import com.songly.music.core.model.Track
@@ -70,6 +82,7 @@ import com.songly.music.ui.viewmodel.HomeUiState
 import java.util.Calendar
 import kotlin.math.absoluteValue
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(
     uiState: HomeUiState,
@@ -79,6 +92,7 @@ fun HomeScreen(
     bottomPadding: PaddingValues,
     onRefresh: () -> Unit,
     onSelectMood: (HomeMood) -> Unit,
+    onSelectChartCountry: (String) -> Unit,
     onOpenFlow: () -> Unit,
     onOpenSmartDj: () -> Unit,
     onOpenWrapped: () -> Unit,
@@ -100,6 +114,11 @@ fun HomeScreen(
             else -> "Late Night Vibe"
         }
     }
+
+    val activeRegion = remember(uiState.effectiveCountryCode) {
+        ChartRegions.find(uiState.effectiveCountryCode)
+    }
+    var showCountrySheet by remember { mutableStateOf(false) }
 
     val trendingFirst = remember(uiState.sections) {
         uiState.sections.firstOrNull { it.title.contains("Trending", true) }
@@ -249,13 +268,13 @@ fun HomeScreen(
                 item {
                     HeroPeekingBannerCarousel(
                         tracks = uiState.heroTracks,
-                        badgePrefix = "TOP 50 LIVE",
+                        badgePrefix = "TOP 50 • ${activeRegion.code}",
                         onPlayRadio = onPlayRadio
                     )
                 }
             }
 
-            // 2) IMMEDIATELY BELOW TOP 50 BANNER: Live Trending 20 Horizontal Carousel
+            // 2) IMMEDIATELY BELOW TOP 50 BANNER: Live Trending 20 Horizontal Carousel with Smart Country Picker
             if (trendingFirst != null) {
                 item(key = "trending_top_shelf") {
                     HorizontalSongSection(
@@ -264,6 +283,14 @@ fun HomeScreen(
                         tracks = trendingFirst.tracks,
                         currentTrackId = currentTrackId,
                         showRankBadges = true,
+                        headerBadge = {
+                            ChartCountryChip(
+                                flagEmoji = activeRegion.flagEmoji,
+                                code = activeRegion.code,
+                                isRefreshing = uiState.isChartsRefreshing,
+                                onClick = { showCountrySheet = true }
+                            )
+                        },
                         onPlayAll = { onPlayQueue(trendingFirst.tracks, 0) },
                         onTrackClick = { idx -> onPlayQueue(trendingFirst.tracks, idx) }
                     )
@@ -390,6 +417,66 @@ fun HomeScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
                         textAlign = TextAlign.Center
                     )
+                }
+            }
+        }
+    }
+
+    if (showCountrySheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showCountrySheet = false },
+            sheetState = sheetState,
+            containerColor = Color(0xFF14141C)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "Charts & Trending Country",
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Updates live Top 50 & Trending 20 charts cleanly for any region.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ChartRegions.ALL.forEach { region ->
+                        val selected = uiState.selectedCountryCode.equals(region.code, ignoreCase = true)
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                onSelectChartCountry(region.code)
+                                showCountrySheet = false
+                            },
+                            leadingIcon = {
+                                if (selected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            },
+                            label = { Text("${region.flagEmoji} ${region.displayName}") },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.20f),
+                                selectedLabelColor = MaterialTheme.colorScheme.primary
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -635,6 +722,53 @@ private inline fun onTrackClickOrPlay(
 ) = onPlayQueue(tracks, idx)
 
 @Composable
+private fun ChartCountryChip(
+    flagEmoji: String,
+    code: String,
+    isRefreshing: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = CircleShape,
+        color = Color(0xFF1A1A24),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+        modifier = Modifier
+            .clip(CircleShape)
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            if (isRefreshing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(12.dp),
+                    strokeWidth = 1.6.dp,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            } else {
+                Text(
+                    text = flagEmoji,
+                    fontSize = 12.sp
+                )
+            }
+            Text(
+                text = code,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = "Change charts country",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp)
+            )
+        }
+    }
+}
+
+@Composable
 private fun HorizontalSongSection(
     title: String,
     subtitle: String?,
@@ -642,6 +776,7 @@ private fun HorizontalSongSection(
     currentTrackId: String?,
     showRankBadges: Boolean,
     rankStart: Int = 1,
+    headerBadge: (@Composable () -> Unit)? = null,
     onPlayAll: () -> Unit,
     onTrackClick: (Int) -> Unit
 ) {
@@ -672,11 +807,17 @@ private fun HorizontalSongSection(
                     )
                 }
             }
-            TextButton(
-                onClick = onPlayAll,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Text("Play All", style = MaterialTheme.typography.labelLarge)
+                headerBadge?.invoke()
+                TextButton(
+                    onClick = onPlayAll,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text("Play All", style = MaterialTheme.typography.labelLarge)
+                }
             }
         }
         LazyRow(

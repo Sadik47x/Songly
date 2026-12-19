@@ -19,6 +19,7 @@ import com.songly.music.core.database.entity.toEntity
 import com.songly.music.core.model.AddonEndpoint
 import com.songly.music.core.model.AudioQualityTier
 import com.songly.music.core.model.AudioSourceType
+import com.songly.music.core.model.ChartRegions
 import com.songly.music.core.model.CrossmixMode
 import com.songly.music.core.model.DownloadEntry
 import com.songly.music.core.model.DspSettingsSnapshot
@@ -49,6 +50,7 @@ import com.songly.music.source.extra.CustomAddonSource
 import com.songly.music.source.extra.JioSaavnSource
 import com.songly.music.source.extra.MonochromeSource
 import com.songly.music.source.extra.NavidromeSource
+import com.songly.music.source.extra.TrackMatcher
 import com.songly.music.source.local.LocalMediaScanner
 import com.songly.music.source.local.LocalMusicSource
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -233,6 +235,9 @@ enum class HomeMood(val label: String, val query: String?) {
 
 data class HomeUiState(
     val isLoading: Boolean = true,
+    val isChartsRefreshing: Boolean = false,
+    val selectedCountryCode: String = ChartRegions.AUTO_CODE,
+    val effectiveCountryCode: String = "IN",
     val selectedMood: HomeMood = HomeMood.FOR_YOU,
     val isMoodLoading: Boolean = false,
     val moodTracks: List<Track> = emptyList(),
@@ -249,7 +254,8 @@ data class HomeUiState(
 class HomeViewModel @Inject constructor(
     private val sourceRegistry: SourceRegistry,
     private val statsDao: StatsDao,
-    private val trackDao: TrackDao
+    private val trackDao: TrackDao,
+    private val prefs: UserPreferencesRepository
 ) : ViewModel() {
 
     private val _homeSections = MutableStateFlow<List<HomeSection>>(emptyList())
@@ -257,12 +263,27 @@ class HomeViewModel @Inject constructor(
     private val _isMoodLoading = MutableStateFlow(false)
     private val _moodTracks = MutableStateFlow<List<Track>>(emptyList())
     private val _isLoading = MutableStateFlow(true)
+    private val _isChartsRefreshing = MutableStateFlow(false)
     private val _error = MutableStateFlow<String?>(null)
     private val moodCache = mutableMapOf<HomeMood, List<Track>>()
     @Volatile
     private var top50HeroCache: List<Track> = emptyList()
+    @Volatile
+    private var latestBaseSections: List<HomeSection> = emptyList()
+    @Volatile
+    private var latestCuratedSections: List<HomeSection> = emptyList()
+    @Volatile
+    private var latestLocalSections: List<HomeSection> = emptyList()
+    @Volatile
+    private var latestPersonalizedIsHistoryDriven: Boolean = false
+    @Volatile
+    private var currentCountryCode: String = "IN"
     private var refreshSeed = 0
     private var lastRefreshAtMs = 0L
+
+    private val countryPrefFlow = prefs.settings
+        .map { it.preferredChartCountry }
+        .distinctUntilChanged()
 
     val uiState: StateFlow<HomeUiState> = combine(
         _isLoading,
@@ -272,7 +293,9 @@ class HomeViewModel @Inject constructor(
         _error,
         _selectedMood,
         _isMoodLoading,
-        _moodTracks
+        _moodTracks,
+        countryPrefFlow,
+        _isChartsRefreshing
     ) { values ->
         val loading = values[0] as Boolean
         @Suppress("UNCHECKED_CAST")
@@ -286,6 +309,12 @@ class HomeViewModel @Inject constructor(
         val moodLoading = values[6] as Boolean
         @Suppress("UNCHECKED_CAST")
         val moodTracks = values[7] as List<Track>
+        val savedCountry = values[8] as String
+        val chartsRefreshing = values[9] as Boolean
+        val effectiveCountry = ChartRegions.resolveEffectiveCode(
+            savedCountry,
+            java.util.Locale.getDefault().country
+        )
 
         val cleanedSections = onlineSections.map { sec ->
             sec.copy(tracks = sec.tracks.map(RadioTrackFilter::cleanTrackMetadata))
@@ -302,7 +331,7 @@ class HomeViewModel @Inject constructor(
         }.distinctBy { it.normalizedKey }.take(15)
 
         val trendingSection = cleanedSections.firstOrNull {
-            it.id.startsWith("yt_chart_") && it.title.contains("Trending", true)
+            it.title.contains("Trending", true)
         }
         val cachedHero50 = top50HeroCache.map(RadioTrackFilter::cleanTrackMetadata)
 
@@ -321,6 +350,9 @@ class HomeViewModel @Inject constructor(
 
         HomeUiState(
             isLoading = loading,
+            isChartsRefreshing = chartsRefreshing,
+            selectedCountryCode = savedCountry,
+            effectiveCountryCode = effectiveCountry,
             selectedMood = mood,
             isMoodLoading = moodLoading,
             moodTracks = moodTracks,
@@ -335,12 +367,76 @@ class HomeViewModel @Inject constructor(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), HomeUiState())
 
     init {
-        refresh()
+        viewModelScope.launch {
+            countryPrefFlow.collectLatest { savedCountry ->
+                val effective = ChartRegions.resolveEffectiveCode(
+                    savedCountry,
+                    java.util.Locale.getDefault().country
+                )
+                val firstBoot = lastRefreshAtMs == 0L
+                val changedCountry = !firstBoot && effective != currentCountryCode
+                currentCountryCode = effective
+                if (firstBoot) {
+                    refresh()
+                } else if (changedCountry) {
+                    refreshChartsForRegion(effective)
+                }
+            }
+        }
+        // Refresh personalized "Featured For You" seamlessly once listening history evolves from empty -> populated
+        viewModelScope.launch {
+            statsDao.observeRecentlyPlayed(1)
+                .map { it.firstOrNull()?.id }
+                .distinctUntilChanged()
+                .collectLatest { latestId ->
+                    if (latestId != null && !latestPersonalizedIsHistoryDriven && lastRefreshAtMs > 0L) {
+                        refreshPersonalizedForYouOnly()
+                    }
+                }
+        }
+    }
+
+    fun selectChartCountry(code: String) {
+        viewModelScope.launch {
+            prefs.setPreferredChartCountry(code)
+        }
     }
 
     fun refreshIfStale() {
         if (System.currentTimeMillis() - lastRefreshAtMs > 30 * 60_000L && !_isLoading.value) {
             refresh()
+        }
+    }
+
+    private fun refreshChartsForRegion(effectiveCountry: String) {
+        viewModelScope.launch {
+            _isChartsRefreshing.value = true
+            val baseSections = fetchRegionalChartAndDiscoverySections(effectiveCountry)
+            if (baseSections.isNotEmpty()) {
+                latestBaseSections = baseSections
+                _homeSections.value = orderHomeSections(
+                    base = latestBaseSections,
+                    curated = latestCuratedSections,
+                    local = latestLocalSections,
+                    effectiveCountry = effectiveCountry
+                )
+            }
+            _isChartsRefreshing.value = false
+        }
+    }
+
+    private fun refreshPersonalizedForYouOnly() {
+        viewModelScope.launch {
+            val personalized = fetchPersonalizedForYouSection(currentCountryCode) ?: return@launch
+            val updatedCurated = listOf(personalized) +
+                latestCuratedSections.filterNot { it.id == "curated_featured_for_you" }
+            latestCuratedSections = updatedCurated
+            _homeSections.value = orderHomeSections(
+                base = latestBaseSections,
+                curated = latestCuratedSections,
+                local = latestLocalSections,
+                effectiveCountry = currentCountryCode
+            )
         }
     }
 
@@ -354,81 +450,280 @@ class HomeViewModel @Inject constructor(
             (cal.get(java.util.Calendar.HOUR_OF_DAY) / 3)
 
         viewModelScope.launch {
+            val savedCountry = runCatching { prefs.settings.first().preferredChartCountry }
+                .getOrDefault(ChartRegions.AUTO_CODE)
+            val effectiveCountry = ChartRegions.resolveEffectiveCode(
+                savedCountry,
+                java.util.Locale.getDefault().country
+            )
+            currentCountryCode = effectiveCountry
             _isLoading.value = true
             _error.value = null
-            val curatedSpecs = HomeCatalogCurator.buildHomeCategories(cal, activeSeed)
 
+            val curatedSpecs = HomeCatalogCurator.buildHomeCategories(cal, activeSeed)
+                .filterNot { it.id == "curated_featured_for_you" }
+
+            val forYouDeferred = async { fetchPersonalizedForYouSection(effectiveCountry) }
             val curatedDeferreds = curatedSpecs.map { spec ->
                 async { fetchCuratedSection(spec, activeSeed) }
             }
             val localDeferred = async {
                 sourceRegistry.getSource(AudioSourceType.LOCAL)?.getHomeSections()
             }
-            val ytDeferred = async {
-                sourceRegistry.getSource(AudioSourceType.YOUTUBE_MUSIC)?.getHomeSections()
+            val regionalDeferred = async {
+                fetchRegionalChartAndDiscoverySections(effectiveCountry)
             }
 
-            val ytResult = ytDeferred.await()
-            val ytSections = ytResult?.getOrNull().orEmpty()
+            val baseSections = regionalDeferred.await()
             val localSections = localDeferred.await()?.getOrNull().orEmpty()
+            latestBaseSections = baseSections
+            latestLocalSections = localSections
 
-            val baseSections = if (ytSections.isNotEmpty()) {
+            if (baseSections.isNotEmpty() || localSections.isNotEmpty()) {
+                _homeSections.value = orderHomeSections(
+                    base = baseSections,
+                    curated = emptyList(),
+                    local = localSections,
+                    effectiveCountry = effectiveCountry
+                )
+                _isLoading.value = false
+            }
+
+            val forYouSection = forYouDeferred.await()
+            val curatedSections = buildList {
+                forYouSection?.let(::add)
+                addAll(curatedDeferreds.mapNotNull { it.await() })
+            }
+            latestCuratedSections = curatedSections
+            val combined = orderHomeSections(
+                base = baseSections,
+                curated = curatedSections,
+                local = localSections,
+                effectiveCountry = effectiveCountry
+            )
+
+            _homeSections.value = combined
+            if (combined.isEmpty()) {
+                _error.value = "Couldn't load music feeds right now"
+            }
+            _isLoading.value = false
+        }
+    }
+
+    private suspend fun fetchRegionalChartAndDiscoverySections(effectiveCountry: String): List<HomeSection> {
+        return kotlinx.coroutines.coroutineScope {
+            val ytDeferred = async {
+                sourceRegistry.getSource(AudioSourceType.YOUTUBE_MUSIC)
+                    ?.getHomeSections(effectiveCountry)
+                    ?.getOrNull()
+                    .orEmpty()
+            }
+            val saavnDeferred = if (effectiveCountry == "IN") {
+                async {
+                    sourceRegistry.getSource(AudioSourceType.JIOSAAVN)
+                        ?.getHomeSections()
+                        ?.getOrNull()
+                        .orEmpty()
+                }
+            } else null
+
+            val ytSections = ytDeferred.await()
+            val saavnSections = saavnDeferred?.await().orEmpty()
+
+            if (effectiveCountry == "IN" && saavnSections.isNotEmpty()) {
+                // Combine Apple Music India Top 50 with JioSaavn's clean mainstream India Superhits Trending 20
+                val saavnTrending = buildIndianSuperhitTrending20(saavnSections)
+                buildList {
+                    addAll(ytSections.filter { it.id.startsWith("apple_top50_") })
+                    saavnTrending?.let(::add)
+                    addAll(ytSections.filterNot { it.id.startsWith("apple_top50_") })
+                }
+            } else if (effectiveCountry == "BD") {
+                // Supplement BD chart shelves with genuine Bangladeshi & Bengali trending hits
+                val bdHitsDeferred = sourceRegistry.getSource(AudioSourceType.YOUTUBE_MUSIC)
+                    ?.searchTracks("bangla trending new songs 2025 2026 bengali hits", limit = 20)
+                    ?.getOrNull()
+                    .orEmpty()
+                buildList {
+                    addAll(ytSections)
+                    if (bdHitsDeferred.isNotEmpty() && ytSections.none { it.title.contains("Trending", true) }) {
+                        add(
+                            HomeSection(
+                                id = "bd_trending_20",
+                                title = "Trending 20 (Bangladesh)",
+                                subtitle = "Popular picks • 🇧🇩 Bangladesh",
+                                tracks = bdHitsDeferred.take(20)
+                            )
+                        )
+                    }
+                }
+            } else if (ytSections.isNotEmpty()) {
                 ytSections
             } else {
                 sourceRegistry.getSource(AudioSourceType.JIOSAAVN)?.getHomeSections()?.getOrNull().orEmpty()
             }
-
-            fun orderHomeSections(base: List<HomeSection>, curated: List<HomeSection>, local: List<HomeSection>): List<HomeSection> {
-                val singleTrending = base.firstOrNull { it.title.contains("Trending", true) }
-                val primaryTop50 = base.firstOrNull {
-                    it.title.contains("Top 50", true) || it.title.contains("Daily Top", true)
-                }
-                top50HeroCache = primaryTop50?.tracks.orEmpty().take(10)
-
-                val top50Tail = primaryTop50?.let { src ->
-                    if (src.tracks.size > 10) {
-                        HomeSection(
-                            id = "yt_chart_tail_top50",
-                            title = "Top 50 • #11–50",
-                            subtitle = "Charts continued (#1–10 in Hero above)",
-                            tracks = src.tracks.drop(10)
-                        )
-                    } else null
-                }
-
-                val curatedTitles = curated.map { it.title.trim().lowercase() }.toSet()
-                val remainingBase = base.filterNot { sec ->
-                    sec.title.contains("Trending", true) ||
-                        sec.title.contains("Top 50", true) ||
-                        sec.title.contains("Daily Top", true) ||
-                        sec.title.contains("Top 100", true) ||
-                        sec.title.trim().lowercase() in curatedTitles
-                }
-                return buildList {
-                    // Single Trending 20 beneath Top 50 Hero, then Top 11-50, then curated & remaining live shelves
-                    singleTrending?.let(::add)
-                    top50Tail?.let(::add)
-                    addAll(curated)
-                    addAll(remainingBase)
-                    addAll(local)
-                }.distinctBy { it.title.trim().lowercase() }
-            }
-
-            if (baseSections.isNotEmpty() || localSections.isNotEmpty()) {
-                _homeSections.value = orderHomeSections(baseSections, emptyList(), localSections)
-                _isLoading.value = false
-            }
-
-            val curatedSections = curatedDeferreds.mapNotNull { it.await() }
-            val combined = orderHomeSections(baseSections, curatedSections, localSections)
-
-            _homeSections.value = combined
-            if (combined.isEmpty()) {
-                _error.value = ytResult?.exceptionOrNull()?.message
-                    ?: "Couldn't load music feeds right now"
-            }
-            _isLoading.value = false
         }
+    }
+
+    private fun buildIndianSuperhitTrending20(saavnSections: List<HomeSection>): HomeSection? {
+        val superhits = saavnSections.firstOrNull {
+            it.title.contains("India Superhits", true)
+        } ?: saavnSections.firstOrNull { it.id.startsWith("saavn_chart_") }
+        ?: saavnSections.firstOrNull { it.id == "saavn_trending" }
+        ?: return null
+        return HomeSection(
+            id = "chart_trending_in",
+            title = "Trending 20 (India)",
+            subtitle = "Fresh Superhits • \uD83C\uDDEE\uD83C\uDDF3 India",
+            tracks = superhits.tracks.take(20)
+        )
+    }
+
+    private fun orderHomeSections(
+        base: List<HomeSection>,
+        curated: List<HomeSection>,
+        local: List<HomeSection>,
+        effectiveCountry: String
+    ): List<HomeSection> {
+        val regionMeta = ChartRegions.find(effectiveCountry)
+        val primaryTop50 = base.firstOrNull { it.id.startsWith("apple_top50_") }
+            ?: base.firstOrNull { it.title.contains("Top 50", true) || it.title.contains("Daily Top", true) }
+            ?: base.firstOrNull { it.title.contains("Trending", true) }
+
+        top50HeroCache = primaryTop50?.tracks.orEmpty().take(10)
+
+        val singleTrending = base.firstOrNull {
+            it.id != primaryTop50?.id && it.title.contains("Trending", true)
+        } ?: primaryTop50?.let { src ->
+            if (src.tracks.size > 10) {
+                HomeSection(
+                    id = "chart_trending_fallback_$effectiveCountry",
+                    title = "Trending 20 (${regionMeta.displayName})",
+                    subtitle = "Top rising • ${regionMeta.flagEmoji} ${regionMeta.displayName}",
+                    tracks = src.tracks.take(20)
+                )
+            } else null
+        }
+
+        val top50Tail = primaryTop50?.let { src ->
+            if (src.tracks.size > 10) {
+                HomeSection(
+                    id = "yt_chart_tail_top50",
+                    title = "Top 50 • #11–50",
+                    subtitle = "${regionMeta.flagEmoji} ${regionMeta.displayName} Charts continued",
+                    tracks = src.tracks.drop(10)
+                )
+            } else null
+        }
+
+        val curatedTitles = curated.map { it.title.trim().lowercase() }.toSet()
+        val remainingBase = base.filterNot { sec ->
+            sec.id == primaryTop50?.id ||
+                sec.id == singleTrending?.id ||
+                sec.title.contains("Trending", true) ||
+                sec.title.contains("Top 50", true) ||
+                sec.title.contains("Daily Top", true) ||
+                sec.title.contains("Top 100", true) ||
+                sec.title.trim().lowercase() in curatedTitles
+        }
+        return buildList {
+            // Single Trending 20 beneath Top 50 Hero, then Top 11-50, then Personalized For You & remaining shelves
+            singleTrending?.let(::add)
+            top50Tail?.let(::add)
+            addAll(curated)
+            addAll(remainingBase)
+            addAll(local)
+        }.distinctBy { it.title.trim().lowercase() }
+    }
+
+    private suspend fun fetchPersonalizedForYouSection(effectiveCountry: String): HomeSection? {
+        val excludedKeys = runCatching { statsDao.observeExcludedKeys().first().toSet() }.getOrDefault(emptySet())
+        val topPlayed = runCatching {
+            statsDao.observeTopPlayedTracks(8).first().map { it.toDomain() }
+        }.getOrDefault(emptyList())
+        val liked = runCatching {
+            trackDao.observeLiked().first().take(8).map { it.toDomain() }
+        }.getOrDefault(emptyList())
+        val recent = runCatching {
+            statsDao.observeRecentlyPlayed(10).first().map { it.toDomain() }
+        }.getOrDefault(emptyList())
+
+        val rawSeeds = (topPlayed + liked + recent)
+            .map(RadioTrackFilter::cleanTrackMetadata)
+            .filter { it.title.isNotBlank() && it.normalizedKey !in excludedKeys }
+            .distinctBy { it.normalizedKey }
+
+        if (rawSeeds.isNotEmpty()) {
+            latestPersonalizedIsHistoryDriven = true
+            val primarySeed = rawSeeds.first()
+            val topArtists = rawSeeds
+                .map { TrackMatcher.normalizeArtist(it.artist) }
+                .filter { it.isNotBlank() && !it.equals("unknown artist", true) }
+                .distinct()
+                .take(2)
+            val secondarySeed = rawSeeds.firstOrNull { cand ->
+                TrackMatcher.normalizeArtist(cand.artist) != TrackMatcher.normalizeArtist(primarySeed.artist)
+            }
+            val recentKeys = recent.take(4).map { it.normalizedKey }.toSet()
+
+            val yt = sourceRegistry.getSource(AudioSourceType.YOUTUBE_MUSIC)
+            val recommendations = kotlinx.coroutines.coroutineScope {
+                val radioPrimary = async {
+                    yt?.getRadioNext(primarySeed, limit = 16)?.getOrNull().orEmpty()
+                }
+                val radioSecond = secondarySeed?.let { s ->
+                    async { yt?.getRadioNext(s, limit = 12)?.getOrNull().orEmpty() }
+                }
+                val artistQuery = if (topArtists.isNotEmpty()) {
+                    async {
+                        yt?.searchTracks("${topArtists.joinToString(" ")} songs", limit = 14)
+                            ?.getOrNull()
+                            .orEmpty()
+                    }
+                } else null
+
+                val combined = buildList {
+                    addAll(radioPrimary.await())
+                    radioSecond?.await()?.let(::addAll)
+                    artistQuery?.await()?.let(::addAll)
+                }
+                    .map(RadioTrackFilter::cleanTrackMetadata)
+                    .filter { it.normalizedKey !in excludedKeys }
+                    .distinctBy { it.normalizedKey }
+
+                val freshFirst = combined.filterNot { it.normalizedKey in recentKeys } +
+                    combined.filter { it.normalizedKey in recentKeys }
+                freshFirst.take(18)
+            }
+
+            if (recommendations.isNotEmpty()) {
+                val artistLabel = topArtists.joinToString(" & ").ifBlank { primarySeed.title }
+                return HomeSection(
+                    id = "curated_featured_for_you",
+                    title = "Featured For You",
+                    subtitle = "Based on $artistLabel & your history",
+                    tracks = recommendations
+                )
+            }
+        }
+
+        latestPersonalizedIsHistoryDriven = false
+        val introQuery = when (effectiveCountry) {
+            "BD" -> "bangla popular hit songs tahsan arijit singh"
+            "US", "GB", "CA", "AU" -> "popular pop chill hits the weeknd dua lipa"
+            "JP" -> "jpop popular hits yoasobi kenshi yonezu"
+            "KR" -> "kpop popular hits bts newjeans iu"
+            else -> "best hindi punjabi hits mix arijit karan aujla pritam"
+        }
+        return fetchCuratedSection(
+            CuratedCategorySpec(
+                id = "curated_featured_for_you",
+                title = "Featured For You",
+                eyebrow = "Play songs to personalize this mix",
+                query = introQuery
+            ),
+            seed = refreshSeed
+        )
     }
 
     private suspend fun fetchCuratedSection(spec: CuratedCategorySpec, seed: Int): HomeSection? {
@@ -759,39 +1054,47 @@ class SearchViewModel @Inject constructor(
         val q = query.trim().lowercase()
         if (q.isEmpty() || candidates.isEmpty()) return candidates.map { it.track }
         val tokens = q.split(Regex("\\s+")).filter { it.length >= 2 }
+        val isLikelyLyricQuery = tokens.size >= 3 || q.contains("lyrics")
 
         return candidates.sortedByDescending { (track, nativeIdx) ->
             val title = track.title.lowercase()
             val artist = track.artist.lowercase()
             val haystack = "$title $artist"
+            val hayWords = haystack.split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }
 
-            // Respect YouTube's ML top result rank strongly instead of letting covers overtake originals
-            var score = (58 - minOf(nativeIdx, 22) * 2)
+            // Preserve native top rank (which already incorporates typo repair + iTunes/Songs official ranking)
+            var score = (62 - minOf(nativeIdx, 22) * 2)
             score += when (track.sourceType) {
                 AudioSourceType.LOCAL -> 22
-                AudioSourceType.YOUTUBE_MUSIC -> 20
+                AudioSourceType.YOUTUBE_MUSIC -> if (track.sourceUri.startsWith("songly://match/")) 8 else 22
                 AudioSourceType.NAVIDROME, AudioSourceType.PLUGIN, AudioSourceType.MONOCHROME -> 10
-                AudioSourceType.JIOSAAVN -> -10
+                AudioSourceType.JIOSAAVN -> -6
             }
 
-            // Down-rank low-relevance variants (karaoke/slowed/reverb/cover/8d/status) unless user typed them
+            // Down-rank low-relevance variants (karaoke/slowed/reverb/cover/8d/status) unless explicitly asked
             VARIANT_PENALTY_MARKERS.forEach { marker ->
                 if (haystack.contains(marker) && !q.contains(marker)) {
-                    score -= 42
+                    score -= if (isLikelyLyricQuery) 48 else 42
                 }
             }
 
-            // Bounded intent polish for exact matches & typos
+            // Exact & prefix intent polish
             if (title == q) score += 26
             else if (title.startsWith(q)) score += 16
             else if (title.contains(q)) score += 10
             if (artist.contains(q)) score += 12
+
             tokens.forEach { tok ->
-                if (haystack.contains(tok)) {
-                    score += 8
-                } else if (tok.length >= 4 && haystack.split(Regex("\\s+")).any { word -> isOneEditAway(tok, word) }) {
-                    score += 5
+                val tokSkel = consonantSkeleton(tok)
+                val matched = when {
+                    haystack.contains(tok) -> 8
+                    tok.length >= 4 && hayWords.any { w ->
+                        (tokSkel.length >= 3 && consonantSkeleton(w) == tokSkel) ||
+                            isWithinEdits(tok, w, if (tok.length >= 5) 2 else 1)
+                    } -> 6
+                    else -> 0
                 }
+                score += matched
             }
             score += (bigramDice(q, title) * 10f).toInt()
             score
@@ -806,6 +1109,19 @@ class SearchViewModel @Inject constructor(
         )
     }
 
+    private fun consonantSkeleton(word: String): String {
+        if (word.length <= 2) return word
+        val sb = StringBuilder(word.length)
+        sb.append(word[0])
+        for (i in 1 until word.length) {
+            val c = word[i]
+            if (c !in "aeiouy" && c != sb.last()) {
+                sb.append(c)
+            }
+        }
+        return sb.toString()
+    }
+
     private fun bigramDice(a: String, b: String): Float {
         if (a.length < 2 || b.length < 2) return 0f
         val left = (0 until a.length - 1).map { a.substring(it, it + 2) }.toSet()
@@ -814,28 +1130,30 @@ class SearchViewModel @Inject constructor(
         return (2f * overlap) / (left.size + right.size).coerceAtLeast(1)
     }
 
-    private fun isOneEditAway(a: String, b: String): Boolean {
-        if (kotlin.math.abs(a.length - b.length) > 1) return false
-        var i = 0
-        var j = 0
-        var edits = 0
-        while (i < a.length && j < b.length) {
-            if (a[i] == b[j]) {
-                i++
-                j++
-            } else {
-                if (++edits > 1) return false
-                when {
-                    a.length > b.length -> i++
-                    b.length > a.length -> j++
-                    else -> {
-                        i++
-                        j++
-                    }
-                }
+    private fun isWithinEdits(a: String, b: String, maxEdits: Int): Boolean {
+        if (kotlin.math.abs(a.length - b.length) > maxEdits) return false
+        val n = a.length
+        val m = b.length
+        var prev = IntArray(m + 1) { it }
+        var curr = IntArray(m + 1)
+        for (i in 1..n) {
+            curr[0] = i
+            var rowMin = curr[0]
+            for (j in 1..m) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                curr[j] = minOf(
+                    prev[j] + 1,
+                    curr[j - 1] + 1,
+                    prev[j - 1] + cost
+                )
+                if (curr[j] < rowMin) rowMin = curr[j]
             }
+            if (rowMin > maxEdits) return false
+            val tmp = prev
+            prev = curr
+            curr = tmp
         }
-        return true
+        return prev[m] <= maxEdits
     }
 }
 
@@ -1039,6 +1357,9 @@ class SettingsViewModel @Inject constructor(
 
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
+
+    private val _isSendingFeedback = MutableStateFlow(false)
+    val isSendingFeedback: StateFlow<Boolean> = _isSendingFeedback.asStateFlow()
 
     val customAddons: StateFlow<List<AddonEndpoint>> = settings
         .map { s ->
@@ -1254,7 +1575,34 @@ class SettingsViewModel @Inject constructor(
         appUpdater.clearStatusMessage()
     }
 
-    fun sendFeedback(message: String) {
+    fun sendFeedback(
+        category: String,
+        message: String,
+        includeDiagnostics: Boolean,
+        onSuccess: () -> Unit
+    ) {
+        if (_isSendingFeedback.value) return
+        viewModelScope.launch {
+            _isSendingFeedback.value = true
+            val result = developerTelemetry.submitFeedbackToCloudflare(
+                category = category,
+                userMessage = message,
+                includeDiagnostics = includeDiagnostics
+            )
+            _isSendingFeedback.value = false
+            result.fold(
+                onSuccess = { msg ->
+                    _statusMessage.value = msg
+                    onSuccess()
+                },
+                onFailure = { err ->
+                    _statusMessage.value = "Couldn't send online (${err.message ?: "check internet"}). Try GitHub fallback."
+                }
+            )
+        }
+    }
+
+    fun shareFeedbackFallback(message: String) {
         developerTelemetry.shareFeedback(message)
     }
 

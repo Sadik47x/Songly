@@ -309,6 +309,12 @@ fun SearchScreen(
                         }
 
                         Text(
+                            text = "Tip: Search by song name, artist, rough spelling, or even a lyric line (e.g. \"hum tere bin ab reh nahi sakte\").",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        Text(
                             text = "Quick Discover",
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                         )

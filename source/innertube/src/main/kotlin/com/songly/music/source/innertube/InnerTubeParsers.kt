@@ -54,7 +54,11 @@ object InnerTubeParsers {
         collectObjectsByKey(root, "didYouMeanRenderer", corrections)
         collectObjectsByKey(root, "showingResultsForRenderer", corrections)
         val correctedQuery = corrections.firstNotNullOfOrNull { obj ->
-            obj["correctedQuery"]?.extractRunsText()?.trim()?.takeIf { it.isNotBlank() }
+            obj["correctedQueryEndpoint"]?.jsonObjectOrNull()
+                ?.get("searchEndpoint")?.jsonObjectOrNull()
+                ?.get("query")?.jsonPrimitive?.contentOrNull
+                ?.trim()?.takeIf { it.isNotBlank() }
+                ?: obj["correctedQuery"]?.extractRunsText()?.trim()?.takeIf { it.isNotBlank() }
         }
 
         val collectors = mutableListOf<JsonObject>()

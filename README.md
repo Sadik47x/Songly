@@ -11,7 +11,10 @@
 
 <p>
   <a href="https://github.com/Sadik47x/Songly/releases/latest">
-    <img src="https://img.shields.io/badge/Download-APK%20v1.0.2-10B981?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v1.0.2" />
+    <img src="https://img.shields.io/badge/Download-APK%20v1.0.3-10B981?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v1.0.3" />
+  </a>
+  <a href="https://applix-store.pages.dev/apps/songly">
+    <img src="https://img.shields.io/badge/Get%20on-Applix%20Store-18181B?style=for-the-badge" alt="Applix Store" />
   </a>
   <a href="https://github.com/Sadik47x">
     <img src="https://img.shields.io/badge/GitHub-Sadik47x-24292F?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Sadik47x" />
@@ -41,7 +44,7 @@
 
 ## Install APK
 
-1. Open [**Releases**](https://github.com/Sadik47x/Songly/releases/latest) and download **`Songly-v1.0.2.apk`**.
+1. Download **`Songly-v1.0.3.apk`** from [**Applix Store**](https://applix-store.pages.dev/apps/songly) or [**GitHub Releases**](https://github.com/Sadik47x/Songly/releases/latest).
 2. Open the APK on your Android device (**Android 8.0 Oreo** or newer) and tap **Install**.
 3. If Google Play Protect asks to scan an app installed outside the Play Store, allow the quick scan or choose **Install anyway** — Songly is open source and built directly from this repository.
 
@@ -52,9 +55,10 @@
 ## Features
 
 ### Playback, Search & Discovery
-- **Home & Live Charts:** Horizontal carousels with Top Charts, Trending releases, mood filters, and seasonal picks.
-- **Multi-Source Engine:** Prioritizes YouTube Music audio (**Earth**), with extended streaming catalogs (**Jupiter** & add-on servers), Navidrome/Subsonic support, and your device's local library (**Offline / MediaStore** FLAC, WAV, ALAC, MP3).
-- **Typo-Tolerant Search & Auto-Radio:** Fast search with instant suggestions, plus continuous artist/genre-matched queue extension so music never runs dry.
+- **Home, Live Charts & Country Switcher:** Real-time **Top 50** & **Trending 20** streaming charts with a one-tap country switcher (India, Global, US, UK, Bangladesh, Pakistan, and more), plus seasonal and mood shelves.
+- **History-Powered Featured For You:** Recommends similar tracks dynamically from your listening history and favorite artists alongside continuous radio queue extension.
+- **Multi-Source Engine:** Prioritizes YouTube Music audio with high-bitrate streaming fallbacks, Navidrome/Subsonic support, and your device's local library (`MediaStore` FLAC, WAV, ALAC, MP3).
+- **Lyric & Typo-Tolerant Search:** Find tracks by song name, artist, rough spelling/missing vowels, or even typed lyric phrases.
 - **Spotify Playlist Importer:** Paste any public Spotify playlist or album link (handles 100+ track playlists automatically, no Spotify login needed), rename playlists anytime, and download tracks for offline playback.
 - **Full Queue Control:** Drag-to-reorder tracks, play next, clear/shuffle, and optional mini-player toggle.
 
@@ -74,7 +78,7 @@
 - **Host Controls & Notifications:** Approve or decline incoming guests (**Allow** / **Decline** notification actions), toggle guest playback control permissions, and cleanly end rooms for all participants when the host leaves.
 - **Verified `@username` Friends:** Claim a handle backed by an `ECDSA` keypair, add friends, and send real-time party invites directly from the now-playing sheet.
 - **Listening Stats:** Accurate track/artist play counts and total minutes with exportable PNG recap share cards.
-- **Integrations & Auto:** **Last.fm** scrobbling, **ListenBrainz**, **Discord Rich Presence** (via optional user token in Settings), and **Android Auto** playback controls.
+- **Integrations, Feedback & Auto:** **Last.fm** scrobbling, **ListenBrainz**, **Discord Rich Presence** (via optional user token in Settings), **Android Auto** playback controls, and direct in-app feedback connected to [Applix](https://applix-store.pages.dev).
 
 ---
 

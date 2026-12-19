@@ -13,10 +13,15 @@ class UriInferenceTest {
         val mono = UniversalPlaybackResolver.inferTrackFromUri("songly://mono/9988")
         val navi = UniversalPlaybackResolver.inferTrackFromUri("songly://navidrome/track42")
         val addon = UniversalPlaybackResolver.inferTrackFromUri("songly://addon/srv1/item9")
+        val match = UniversalPlaybackResolver.inferTrackFromUri("songly://match/in_12345")
         val local = UniversalPlaybackResolver.inferTrackFromUri("content://media/external/audio/media/5")
 
         assertEquals(AudioSourceType.YOUTUBE_MUSIC, yt.sourceType)
         assertEquals("yt_4NRXx6U8ABQ", yt.id)
+
+        assertEquals(AudioSourceType.YOUTUBE_MUSIC, match.sourceType)
+        assertEquals("match_in_12345", match.id)
+        assertEquals("songly://match/in_12345", match.sourceUri)
 
         assertEquals(AudioSourceType.JIOSAAVN, saavn.sourceType)
         assertEquals("saavn_abc123", saavn.id)
