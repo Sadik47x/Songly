@@ -57,6 +57,17 @@ class DspController @Inject constructor(
 
     @Volatile
     var isPlayerGlowObserved: Boolean = false
+        private set
+
+    private val _playerGlowObserved = MutableStateFlow(false)
+    val playerGlowObserved: StateFlow<Boolean> = _playerGlowObserved.asStateFlow()
+
+    fun setPlayerGlowObserved(observed: Boolean) {
+        if (isPlayerGlowObserved != observed || _playerGlowObserved.value != observed) {
+            isPlayerGlowObserved = observed
+            _playerGlowObserved.value = observed
+        }
+    }
 
     private var persistJob: Job? = null
 

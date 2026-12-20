@@ -24,11 +24,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.palette.graphics.Palette
-import coil3.ImageLoader
+import coil3.SingletonImageLoader
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import coil3.request.allowHardware
 import coil3.toBitmap
+import com.songly.music.core.model.ArtworkUrlUpgrader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -104,9 +105,10 @@ fun rememberArtworkAccentColor(
         }
         val color = withContext(Dispatchers.IO) {
             runCatching {
-                val loader = ImageLoader(context)
+                val loader = SingletonImageLoader.get(context)
+                val upgradedUrl = ArtworkUrlUpgrader.upgrade(artworkUrl, 600) ?: artworkUrl
                 val req = ImageRequest.Builder(context)
-                    .data(artworkUrl)
+                    .data(upgradedUrl)
                     .allowHardware(false)
                     .size(128)
                     .build()

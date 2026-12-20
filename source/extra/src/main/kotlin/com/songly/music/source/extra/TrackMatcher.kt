@@ -15,15 +15,28 @@ object TrackMatcher {
         "\\[[^\\]]*(?:official|audio|video|lyric|visualizer|hd|4k|8k|explicit|remaster|feat\\.|ft\\.)[^\\]]*]",
         RegexOption.IGNORE_CASE
     )
+    private val trailingChannelRegex = Regex("\\s*\\|.*$")
+    private val trailingFromMovieRegex = Regex("\\s*-\\s*From\\s+\"?[^\"]+\"?$", RegexOption.IGNORE_CASE)
     private val nonWordRegex = Regex("[^\\p{L}\\p{N}\\s]")
 
     fun normalizeTitle(raw: String): String =
-        raw.replace(noiseParenRegex, " ")
+        raw.replace(trailingChannelRegex, " ")
+            .replace(trailingFromMovieRegex, " ")
+            .replace(noiseParenRegex, " ")
             .replace(noiseBracketRegex, " ")
             .replace(nonWordRegex, " ")
             .lowercase()
             .replace(Regex("\\s+"), " ")
             .trim()
+
+    fun primaryArtist(raw: String): String {
+        val cleaned = normalizeArtist(raw)
+        return raw.split(",", "&", " feat.", " ft.", " x ", ignoreCase = true)
+            .firstOrNull()
+            ?.let(::normalizeArtist)
+            ?.takeIf { it.isNotBlank() }
+            ?: cleaned
+    }
 
     fun normalizeArtist(raw: String): String =
         raw.replace(" - Topic", "", ignoreCase = true)

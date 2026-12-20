@@ -12,6 +12,7 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -50,8 +51,12 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.HowToReg
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Notifications
@@ -61,12 +66,15 @@ import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -94,15 +102,19 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusEvent
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.core.content.ContextCompat
@@ -114,6 +126,7 @@ import com.songly.music.core.ui.components.ArtworkCover
 import com.songly.music.core.ui.glass.songlyGlass
 import com.songly.music.social.FriendStatus
 import com.songly.music.social.IncomingPartyInvite
+import com.songly.music.social.RoomMemberInfo
 import com.songly.music.social.SocialHandleHelper
 import com.songly.music.social.SocialSyncUiState
 import com.songly.music.social.SyncRole
@@ -139,6 +152,8 @@ fun SocialSyncScreen(
     onSkipRoomNext: () -> Unit,
     onSkipRoomPrevious: () -> Unit,
     onClaimUsername: (String, String) -> Unit,
+    onSetRecoveryPin: (String) -> Unit = {},
+    onRestoreUsernameWithPin: (String, String) -> Unit = { _, _ -> },
     onSendFriendRequest: (String) -> Unit,
     onAcceptFriendRequest: (String) -> Unit,
     onDeclineFriendRequest: (String) -> Unit,
@@ -163,6 +178,12 @@ fun SocialSyncScreen(
         mutableStateOf(profile.handle)
     }
     var editingProfile by remember { mutableStateOf(false) }
+    var inviteFriendsExpanded by remember { mutableStateOf(false) }
+    var showRecoveryPinDialog by remember { mutableStateOf(false) }
+    var showRestoreDialog by remember { mutableStateOf(false) }
+    var recoveryPinDraft by remember { mutableStateOf("") }
+    var restoreHandleDraft by remember { mutableStateOf("") }
+    var restorePinDraft by remember { mutableStateOf("") }
     var addFriendHandle by remember { mutableStateOf("") }
     var friendSearchQuery by remember { mutableStateOf("") }
     var showFriendsSheet by remember { mutableStateOf(false) }
@@ -467,32 +488,96 @@ fun SocialSyncScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Rounded.Public, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                             Text(
-                                text = if (syncState.role == SyncRole.HOST) "Hosting Online" else "Online Party",
-                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                                text = if (syncState.role == SyncRole.HOST) "Hosting Online" else "Party Room",
+                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Surface(
-                            color = if (syncState.isConnected) Color(0xFF10B981).copy(alpha = 0.2f) else Color.White.copy(alpha = 0.12f),
-                            shape = RoundedCornerShape(10.dp)
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            val transport = syncState.transportMode.ifBlank { "Cloud Relay" }
-                            val badge = when {
-                                syncState.isConnected && syncState.networkRttMs > 0L ->
-                                    "${syncState.members.size.coerceAtLeast(1)} Listening · $transport · ${syncState.networkRttMs}ms"
-                                syncState.isConnected ->
-                                    "${syncState.members.size.coerceAtLeast(1)} Listening · $transport"
-                                else -> "Connecting"
+                            Surface(
+                                color = Color.White.copy(alpha = 0.11f),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Headphones,
+                                        contentDescription = "Listeners in room",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "${syncState.members.size.coerceAtLeast(1)}",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = Color.White,
+                                        maxLines = 1
+                                    )
+                                }
                             }
-                            Text(
-                                text = badge,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (syncState.isConnected) Color(0xFF10B981) else Color.White,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
+
+                            val isWifiLan = syncState.transportMode.contains("Wi-Fi", ignoreCase = true)
+                            Surface(
+                                color = if (syncState.isConnected) Color(0xFF10B981).copy(alpha = 0.2f) else Color.White.copy(alpha = 0.12f),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    when {
+                                        isWifiLan -> {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Wifi,
+                                                contentDescription = "Wi-Fi LAN",
+                                                tint = Color(0xFF10B981),
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text(
+                                                text = if (syncState.networkRttMs > 0L) "Wi-Fi · ${syncState.networkRttMs}ms" else "Wi-Fi",
+                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                color = Color(0xFF10B981),
+                                                maxLines = 1
+                                            )
+                                        }
+                                        syncState.isConnected -> {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color(0xFF10B981))
+                                            )
+                                            Text(
+                                                text = if (syncState.networkRttMs > 0L) "${syncState.networkRttMs}ms" else "Live",
+                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                color = Color(0xFF10B981),
+                                                maxLines = 1
+                                            )
+                                        }
+                                        else -> {
+                                            Text(
+                                                text = "Connecting",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = Color.White,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -758,27 +843,158 @@ fun SocialSyncScreen(
                         }
                     }
 
-                    // In-Room Friend Management & Invites (works without leaving room)
+                    // Single Collapsible Invite & Add Friends section + Sync Offset control
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        FilledTonalButton(
-                            onClick = { showFriendsSheet = true },
+                        Surface(
+                            onClick = { inviteFriendsExpanded = !inviteFriendsExpanded },
+                            color = Color.White.copy(alpha = 0.08f),
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Icon(Icons.Rounded.PersonAdd, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                if (acceptedFriends.isEmpty()) "Add / Invite Friends"
-                                else "Add / Invite Friends (${acceptedFriends.size})"
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PersonAdd,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = if (acceptedFriends.isEmpty()) "Invite & Add Friends" else "Invite & Add Friends (${acceptedFriends.size})",
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Icon(
+                                    imageVector = if (inviteFriendsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = if (inviteFriendsExpanded) "Collapse" else "Expand",
+                                    tint = Color.White.copy(alpha = 0.78f),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                         OutlinedButton(
                             onClick = { showAudioOffsetControls = !showAudioOffsetControls }
                         ) {
                             Icon(Icons.Rounded.Tune, contentDescription = "Audio Sync Offset", modifier = Modifier.size(16.dp))
+                        }
+                    }
+
+                    AnimatedVisibility(visible = inviteFriendsExpanded) {
+                        Surface(
+                            color = Color(0xFF15151E),
+                            shape = RoundedCornerShape(18.dp),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.1f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = addFriendHandle,
+                                        onValueChange = { addFriendHandle = SocialHandleHelper.filterTyping(it) },
+                                        prefix = { Text("@") },
+                                        placeholder = { Text("add friend_username") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Button(
+                                        onClick = {
+                                            onSendFriendRequest(addFriendHandle)
+                                            addFriendHandle = ""
+                                        },
+                                        enabled = profile.handle.isNotBlank() && SocialHandleHelper.isValidHandle(addFriendHandle)
+                                    ) {
+                                        Text("Add")
+                                    }
+                                }
+
+                                if (acceptedFriends.isEmpty()) {
+                                    Text(
+                                        text = "Add friends by @username above to invite them into this live party.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    acceptedFriends.take(5).forEach { friend ->
+                                        val normHandle = friend.handle.lowercase()
+                                        val inRoom = normHandle in syncState.inRoomHandles
+                                        val invited = normHandle in syncState.invitedFriendHandles
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(Color.White.copy(alpha = 0.05f), RoundedCornerShape(14.dp))
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = friend.displayName.ifBlank { "@${friend.handle}" },
+                                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = "@${friend.handle}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            when {
+                                                inRoom -> Surface(
+                                                    color = Color(0xFF10B981).copy(alpha = 0.16f),
+                                                    shape = RoundedCornerShape(12.dp)
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                    ) {
+                                                        Icon(Icons.Rounded.Check, contentDescription = null, tint = Color(0xFF10B981), modifier = Modifier.size(14.dp))
+                                                        Text("In Room", style = MaterialTheme.typography.labelMedium, color = Color(0xFF10B981))
+                                                    }
+                                                }
+                                                invited -> TextButton(onClick = { onInviteFriend(friend.handle) }) {
+                                                    Text("Invited ✓")
+                                                }
+                                                else -> FilledTonalButton(onClick = { onInviteFriend(friend.handle) }) {
+                                                    Text("Invite")
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (acceptedFriends.size > 5) {
+                                        TextButton(
+                                            onClick = { showFriendsSheet = true },
+                                            modifier = Modifier.align(Alignment.End)
+                                        ) {
+                                            Text("View all (${acceptedFriends.size})")
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -821,70 +1037,81 @@ fun SocialSyncScreen(
                         }
                     }
 
-                    if (acceptedFriends.isNotEmpty()) {
-                        val quickSlice = remember(acceptedFriends) { acceptedFriends.take(4) }
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            quickSlice.forEach { friend ->
-                                val normHandle = friend.handle.lowercase()
-                                val inRoom = normHandle in syncState.inRoomHandles
-                                val invited = normHandle in syncState.invitedFriendHandles
-                                when {
-                                    inRoom -> Surface(
-                                        color = Color(0xFF10B981).copy(alpha = 0.16f),
-                                        shape = RoundedCornerShape(18.dp),
-                                        border = BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.35f))
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                        ) {
-                                            Icon(
-                                                Icons.Rounded.Check,
-                                                contentDescription = null,
-                                                tint = Color(0xFF10B981),
-                                                modifier = Modifier.size(14.dp)
-                                            )
-                                            Text(
-                                                text = "@${friend.handle} · In Room",
-                                                style = MaterialTheme.typography.labelLarge,
-                                                color = Color(0xFF10B981)
-                                            )
-                                        }
-                                    }
-                                    invited -> FilledTonalButton(
-                                        onClick = { onInviteFriend(friend.handle) },
-                                        colors = ButtonDefaults.filledTonalButtonColors(
-                                            containerColor = Color.White.copy(alpha = 0.10f)
-                                        )
-                                    ) {
-                                        Text("@${friend.handle} · Invited ✓")
-                                    }
-                                    else -> FilledTonalButton(onClick = { onInviteFriend(friend.handle) }) {
-                                        Text("Invite @${friend.handle}")
-                                    }
-                                }
+                    val displayMembers = remember(syncState.roomMembers, syncState.members) {
+                        if (syncState.roomMembers.isNotEmpty()) {
+                            syncState.roomMembers
+                        } else {
+                            syncState.members.mapIndexed { idx, raw ->
+                                RoomMemberInfo(
+                                    senderId = "m_$idx",
+                                    displayName = raw.removeSuffix(" (Host)").trim(),
+                                    isHost = raw.endsWith("(Host)")
+                                )
                             }
                         }
                     }
 
                     FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        syncState.members.forEach { member ->
+                        displayMembers.forEach { member ->
+                            val cleanName = member.displayName.removeSuffix(" (Host)").trim()
+                                .ifBlank { member.handle.ifBlank { "Friend" } }
+                            val initial = cleanName.firstOrNull()?.uppercaseChar()?.toString() ?: "S"
                             Surface(
-                                color = Color.White.copy(alpha = 0.1f),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text(
-                                    text = member,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                color = Color.White.copy(alpha = 0.09f),
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (member.isHost) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                                    else Color.White.copy(alpha = 0.10f)
                                 )
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 7.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(26.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                Brush.linearGradient(
+                                                    listOf(Color(0xFFFF3B5C), Color(0xFF8B5CF6))
+                                                )
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = initial,
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                            color = Color.White
+                                        )
+                                    }
+                                    Text(
+                                        text = cleanName,
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (member.isHost) {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
+                                            shape = RoundedCornerShape(8.dp)
+                                        ) {
+                                            Text(
+                                                text = "Host",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1142,6 +1369,10 @@ fun SocialSyncScreen(
 
         // Unique Username Identity Card
         item {
+            val nowMs = System.currentTimeMillis()
+            val cooldownRemainingMs = (profile.nextHandleChangeAvailableAtMs - nowMs).coerceAtLeast(0L)
+            val isRenameLocked = profile.handle.isNotBlank() && !syncState.handleMigrationConflict && cooldownRemainingMs > 0L
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1149,6 +1380,21 @@ fun SocialSyncScreen(
                     .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (syncState.handleMigrationConflict) {
+                    Surface(
+                        color = Color(0xFFF59E0B).copy(alpha = 0.18f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.45f))
+                    ) {
+                        Text(
+                            text = "Another account claimed your old @username first — pick a free new @username once!",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFFDE68A),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+
                 if (profile.handle.isBlank() || editingProfile) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1165,7 +1411,7 @@ fun SocialSyncScreen(
                                 tint = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = if (profile.handle.isBlank()) "Create Your Unique Username" else "Edit Username",
+                                text = if (profile.handle.isBlank()) "Create Your Unique Username" else "Edit Profile & Username",
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                             )
                         }
@@ -1176,10 +1422,25 @@ fun SocialSyncScreen(
                         }
                     }
                     Text(
-                        text = "Pick a unique @username so friends can add you and send live Party Invites anywhere.",
+                        text = "Usernames are permanent globally and stay locked for 24 hours after each change.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (isRenameLocked) {
+                        val remHours = ((cooldownRemainingMs / 60_000L) / 60L).toInt()
+                        val remMins = ((cooldownRemainingMs / 60_000L) % 60L).toInt()
+                        Surface(
+                            color = Color.White.copy(alpha = 0.08f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(
+                                text = "Username locked for ${remHours}h ${remMins}m (Display Name can still be updated anytime)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color(0xFFFBBF24),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
                     OutlinedTextField(
                         value = displayNameDraft,
                         onValueChange = { displayNameDraft = it.take(28) },
@@ -1191,12 +1452,13 @@ fun SocialSyncScreen(
                             .scrollIntoViewOnFocus(handleBringIntoView)
                     )
                     OutlinedTextField(
-                        value = handleDraft,
-                        onValueChange = { handleDraft = SocialHandleHelper.filterTyping(it) },
+                        value = if (isRenameLocked) profile.handle else handleDraft,
+                        onValueChange = { if (!isRenameLocked) handleDraft = SocialHandleHelper.filterTyping(it) },
+                        enabled = !isRenameLocked,
                         prefix = { Text("@") },
                         label = { Text("Unique Username") },
                         placeholder = { Text("sadik_07") },
-                        supportingText = { Text("3-20 lowercase letters, numbers, or _") },
+                        supportingText = { Text("3-20 lowercase letters, numbers, or _ · Locked 24h on save") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                         keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
@@ -1204,12 +1466,13 @@ fun SocialSyncScreen(
                             .fillMaxWidth()
                             .scrollIntoViewOnFocus(handleBringIntoView)
                     )
+                    val targetHandleToSubmit = if (isRenameLocked) profile.handle else handleDraft
                     Button(
                         onClick = {
-                            onClaimUsername(handleDraft, displayNameDraft)
+                            onClaimUsername(targetHandleToSubmit, displayNameDraft)
                             editingProfile = false
                         },
-                        enabled = !syncState.isCheckingHandle && SocialHandleHelper.isValidHandle(handleDraft),
+                        enabled = !syncState.isCheckingHandle && SocialHandleHelper.isValidHandle(targetHandleToSubmit),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         if (syncState.isCheckingHandle) {
@@ -1220,7 +1483,27 @@ fun SocialSyncScreen(
                             )
                             Spacer(Modifier.width(8.dp))
                         }
-                        Text(if (profile.handle.isBlank()) "Claim Unique @username" else "Save @username")
+                        Text(
+                            when {
+                                profile.handle.isBlank() -> "Claim Unique @username"
+                                isRenameLocked -> "Save Display Name"
+                                else -> "Save @username"
+                            }
+                        )
+                    }
+                    if (profile.handle.isBlank()) {
+                        TextButton(
+                            onClick = {
+                                restoreHandleDraft = ""
+                                restorePinDraft = ""
+                                showRestoreDialog = true
+                            },
+                            modifier = Modifier.align(Alignment.CenterHorizontally)
+                        ) {
+                            Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Already had an @username? Restore with PIN")
+                        }
                     }
                 } else {
                     Row(
@@ -1259,6 +1542,42 @@ fun SocialSyncScreen(
                             IconButton(onClick = { editingProfile = true }) {
                                 Icon(Icons.Rounded.Edit, contentDescription = "Edit username")
                             }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Key,
+                                contentDescription = null,
+                                tint = if (profile.hasRecoveryPin) Color(0xFF10B981) else Color(0xFFFBBF24),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (profile.hasRecoveryPin) {
+                                    "Recovery PIN protected"
+                                } else {
+                                    "Set a Recovery PIN to never lose @${profile.handle}"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (profile.hasRecoveryPin) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                recoveryPinDraft = ""
+                                showRecoveryPinDialog = true
+                            }
+                        ) {
+                            Text(if (profile.hasRecoveryPin) "Change PIN" else "Set PIN")
                         }
                     }
                 }
@@ -1680,5 +1999,91 @@ fun SocialSyncScreen(
                 Spacer(Modifier.height(10.dp))
             }
         }
+    }
+
+    if (showRecoveryPinDialog) {
+        AlertDialog(
+            onDismissRequest = { showRecoveryPinDialog = false },
+            title = { Text("Recovery PIN for @${profile.handle}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Your PIN encrypts your identity key locally on-device. Even Songly cannot read your PIN, so write it down safely to restore @${profile.handle} after reinstalling or switching phones.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = recoveryPinDraft,
+                        onValueChange = { recoveryPinDraft = it.take(12) },
+                        label = { Text("4-12 character PIN") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSetRecoveryPin(recoveryPinDraft)
+                        showRecoveryPinDialog = false
+                    },
+                    enabled = recoveryPinDraft.trim().length in 4..12
+                ) {
+                    Text("Save PIN")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRecoveryPinDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showRestoreDialog) {
+        AlertDialog(
+            onDismissRequest = { showRestoreDialog = false },
+            title = { Text("Restore @username") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Enter the @username and Recovery PIN from your previous install.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = restoreHandleDraft,
+                        onValueChange = { restoreHandleDraft = SocialHandleHelper.filterTyping(it) },
+                        prefix = { Text("@") },
+                        label = { Text("Your @username") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = restorePinDraft,
+                        onValueChange = { restorePinDraft = it.take(12) },
+                        label = { Text("Recovery PIN") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onRestoreUsernameWithPin(restoreHandleDraft, restorePinDraft)
+                        showRestoreDialog = false
+                    },
+                    enabled = SocialHandleHelper.isValidHandle(restoreHandleDraft) &&
+                        restorePinDraft.trim().length in 4..12
+                ) {
+                    Text("Restore Account")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRestoreDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }

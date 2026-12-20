@@ -1,5 +1,6 @@
 package com.songly.music.source.innertube
 
+import com.songly.music.core.model.ArtworkUrlUpgrader
 import com.songly.music.core.model.AudioQualityTier
 import com.songly.music.core.model.AudioSourceType
 import com.songly.music.core.model.HomeSection
@@ -354,9 +355,10 @@ object InnerTubeParsers {
 
     private fun extractLargestThumbnailFromList(list: JsonArray?): String? {
         if (list == null) return null
-        return list.mapNotNull { it.jsonObjectOrNull() }
+        val rawUrl = list.mapNotNull { it.jsonObjectOrNull() }
             .maxByOrNull { it["width"]?.jsonPrimitive?.longOrNull ?: 0L }
             ?.get("url")?.jsonPrimitive?.contentOrNull
+        return ArtworkUrlUpgrader.upgrade(rawUrl)
     }
 
     private fun collectObjectsByKey(

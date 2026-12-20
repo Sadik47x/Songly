@@ -4,17 +4,28 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import com.songly.music.BuildConfig
 import com.songly.music.core.database.UserPreferencesRepository
+import com.songly.music.playback.PlaybackCoordinator
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -25,19 +36,27 @@ import org.json.JSONObject
 import timber.log.Timber
 
 /**
- * Opt-in anonymous session and non-fatal error telemetry using an opaque install hash.
- * Credentials, handles, IP addresses, and listening history are never included.
+ * Opt-in anonymous daily usage summary and non-fatal diagnostics using an opaque install hash.
+ * Batches <= 1-2 requests/user/day so Cloudflare free tier scales cleanly with zero PII or song history.
  */
 @Singleton
 class DeveloperTelemetry @Inject constructor(
     @ApplicationContext private val context: Context,
     private val prefs: UserPreferencesRepository,
     private val okHttpClient: OkHttpClient,
-    private val remoteConfigManager: RemoteConfigManager
+    private val remoteConfigManager: RemoteConfigManager,
+    private val playbackCoordinator: PlaybackCoordinator
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val localPrefs = context.getSharedPreferences("songly_telemetry", Context.MODE_PRIVATE)
     private val recentNonFatalNotes = ArrayDeque<String>(6)
+    private val counterLock = Any()
+
+    private var activeTickerJob: Job? = null
+    private var lastObservedTrackId: String? = null
+
+    @Volatile
+    private var isPartySyncActive: Boolean = false
 
     private val anonymousInstallHash: String by lazy {
         val rawId = localPrefs.getString("anon_seed", null)
@@ -50,32 +69,176 @@ class DeveloperTelemetry @Inject constructor(
             .take(16)
     }
 
-    fun recordLaunchPing() {
-        val endpoint = BuildConfig.TELEMETRY_ENDPOINT.trim()
-        if (endpoint.isBlank()) return
+    init {
+        observePlaybackStats()
+    }
 
+    fun setPartySyncActive(active: Boolean) {
+        isPartySyncActive = active
+    }
+
+    private fun telemetryEndpoint(): String =
+        remoteConfigManager.config.value.telemetryUrl.trim()
+            .ifBlank { BuildConfig.TELEMETRY_ENDPOINT.trim() }
+
+    private fun utcToday(): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }.format(Date())
+
+    private fun observePlaybackStats() {
         scope.launch {
-            val settings = runCatching { prefs.settings.first() }.getOrNull() ?: return@launch
-            if (!settings.telemetryEnabled) return@launch
+            playbackCoordinator.uiState
+                .map { Triple(it.isPlaying, it.currentTrack?.id, isPartySyncActive) }
+                .distinctUntilChanged()
+                .collect { (isPlaying, trackId, _) ->
+                    if (isPlaying && !trackId.isNullOrBlank()) {
+                        if (trackId != lastObservedTrackId) {
+                            lastObservedTrackId = trackId
+                            incrementDailyCounters(addPlayedSec = 0L, addPartySec = 0L, addTrack = 1)
+                        }
+                        if (activeTickerJob?.isActive != true) {
+                            startPlaybackTicker()
+                        }
+                    } else {
+                        stopPlaybackTickerAndMaybeFlush()
+                    }
+                }
+        }
+    }
 
-            val now = System.currentTimeMillis()
-            val lastPing = localPrefs.getLong("last_launch_ping_ms", 0L)
-            if (now - lastPing < 12 * 60 * 60 * 1_000L) return@launch
-
-            val payload = JSONObject().apply {
-                put("event", "session_start")
-                put("install_hash", anonymousInstallHash)
-                put("app_version", BuildConfig.VERSION_NAME)
-                put("version_code", BuildConfig.VERSION_CODE)
-                put("android_sdk", Build.VERSION.SDK_INT)
-                put("device_brand", Build.BRAND.take(32))
-                put("ts_ms", now)
-            }
-            if (postEvent(endpoint, payload)) {
-                localPrefs.edit().putLong("last_launch_ping_ms", now).apply()
+    private fun startPlaybackTicker() {
+        activeTickerJob?.cancel()
+        activeTickerJob = scope.launch {
+            var lastTickElapsed = SystemClock.elapsedRealtime()
+            while (isActive) {
+                delay(20_000L)
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val deltaSec = ((nowElapsed - lastTickElapsed) / 1000L).coerceIn(1L, 60L)
+                lastTickElapsed = nowElapsed
+                if (playbackCoordinator.uiState.value.isPlaying) {
+                    incrementDailyCounters(
+                        addPlayedSec = deltaSec,
+                        addPartySec = if (isPartySyncActive) deltaSec else 0L,
+                        addTrack = 0
+                    )
+                }
             }
         }
     }
+
+    private fun stopPlaybackTickerAndMaybeFlush() {
+        activeTickerJob?.cancel()
+        activeTickerJob = null
+        scope.launch {
+            flushDailyUsageIfNeeded(onPause = true)
+        }
+    }
+
+    private fun rollDayLocked(today: String) {
+        val storedDate = localPrefs.getString("usage_date", "").orEmpty()
+        if (storedDate != today) {
+            localPrefs.edit()
+                .putString("usage_date", today)
+                .putLong("played_seconds", 0L)
+                .putLong("party_seconds", 0L)
+                .putInt("tracks_played", 0)
+                .putInt("launches", 0)
+                .putInt("last_flushed_min", -1)
+                .putLong("last_flush_ms", 0L)
+                .apply()
+        }
+    }
+
+    private fun incrementDailyCounters(
+        addPlayedSec: Long,
+        addPartySec: Long,
+        addTrack: Int,
+        addLaunch: Int = 0
+    ) {
+        synchronized(counterLock) {
+            val today = utcToday()
+            rollDayLocked(today)
+            val playedSec = localPrefs.getLong("played_seconds", 0L) + addPlayedSec
+            val partySec = localPrefs.getLong("party_seconds", 0L) + addPartySec
+            val tracks = localPrefs.getInt("tracks_played", 0) + addTrack
+            val launches = localPrefs.getInt("launches", 0) + addLaunch
+            localPrefs.edit()
+                .putLong("played_seconds", playedSec)
+                .putLong("party_seconds", partySec)
+                .putInt("tracks_played", tracks)
+                .putInt("launches", launches.coerceAtLeast(1))
+                .apply()
+        }
+    }
+
+    fun recordLaunchPing() {
+        scope.launch {
+            incrementDailyCounters(addPlayedSec = 0L, addPartySec = 0L, addTrack = 0, addLaunch = 1)
+            flushDailyUsageIfNeeded(onPause = false)
+        }
+    }
+
+    private suspend fun flushDailyUsageIfNeeded(onPause: Boolean) {
+        val endpoint = telemetryEndpoint()
+        if (!endpoint.startsWith("https://")) return
+
+        val settings = runCatching { prefs.settings.first() }.getOrNull() ?: return
+        if (!settings.telemetryEnabled) return
+
+        val now = System.currentTimeMillis()
+        val snapshot = synchronized(counterLock) {
+            val today = utcToday()
+            rollDayLocked(today)
+            val playedMin = (localPrefs.getLong("played_seconds", 0L) / 60L).toInt()
+            val partyMin = (localPrefs.getLong("party_seconds", 0L) / 60L).toInt()
+            val tracks = localPrefs.getInt("tracks_played", 0)
+            val launches = localPrefs.getInt("launches", 1).coerceAtLeast(1)
+            val lastFlushedMin = localPrefs.getInt("last_flushed_min", -1)
+            val lastFlushMs = localPrefs.getLong("last_flush_ms", 0L)
+
+            val shouldFlush = if (onPause) {
+                (playedMin - lastFlushedMin) >= 10 && (now - lastFlushMs) >= 3 * 60 * 60 * 1_000L
+            } else {
+                lastFlushedMin < 0 || (now - lastFlushMs) >= 12 * 60 * 60 * 1_000L
+            }
+
+            if (!shouldFlush) return
+            DailySnapshot(today, playedMin, tracks, partyMin, launches)
+        }
+
+        val payload = JSONObject().apply {
+            put("event", "daily_usage")
+            put("usage_date", snapshot.date)
+            put("install_hash", anonymousInstallHash)
+            put("app_version", BuildConfig.VERSION_NAME)
+            put("version_code", BuildConfig.VERSION_CODE)
+            put("android_sdk", Build.VERSION.SDK_INT)
+            put("device_brand", Build.BRAND.take(32))
+            put("played_minutes", snapshot.playedMinutes)
+            put("tracks_played", snapshot.tracksPlayed)
+            put("party_minutes", snapshot.partyMinutes)
+            put("launches", snapshot.launches)
+            put("ts_ms", now)
+        }
+
+        if (postEvent(endpoint, payload)) {
+            synchronized(counterLock) {
+                localPrefs.edit()
+                    .putInt("last_flushed_min", snapshot.playedMinutes)
+                    .putLong("last_flush_ms", now)
+                    .apply()
+            }
+        }
+    }
+
+    private data class DailySnapshot(
+        val date: String,
+        val playedMinutes: Int,
+        val tracksPlayed: Int,
+        val partyMinutes: Int,
+        val launches: Int
+    )
 
     fun recordNonFatalError(area: String, summary: String) {
         val cleanEntry = "[${BuildConfig.VERSION_NAME}] ${area.take(32)}: ${summary.take(140)}"
@@ -83,8 +246,8 @@ class DeveloperTelemetry @Inject constructor(
             if (recentNonFatalNotes.size >= 5) recentNonFatalNotes.removeFirst()
             recentNonFatalNotes.addLast(cleanEntry)
         }
-        val endpoint = BuildConfig.TELEMETRY_ENDPOINT.trim()
-        if (endpoint.isBlank()) return
+        val endpoint = telemetryEndpoint()
+        if (!endpoint.startsWith("https://")) return
         scope.launch {
             val settings = runCatching { prefs.settings.first() }.getOrNull() ?: return@launch
             if (!settings.telemetryEnabled) return@launch

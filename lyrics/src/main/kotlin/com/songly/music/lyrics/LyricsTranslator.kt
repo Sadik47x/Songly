@@ -17,7 +17,6 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import kotlinx.serialization.json.putJsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -25,8 +24,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import timber.log.Timber
 
 /**
- * Translates lyric lines using either user-configured OpenAI-compatible LLM or
- * zero-config free Google Translate fallback.
+ * Translates & transliterates (Romanized/Hinglish) lyric lines via optional user LLM or
+ * zero-config Google endpoint.
  */
 @Singleton
 class LyricsTranslator @Inject constructor(
@@ -34,6 +33,23 @@ class LyricsTranslator @Inject constructor(
     private val json: Json,
     private val prefs: UserPreferencesRepository
 ) {
+    suspend fun romanize(document: LyricsDocument): Result<LyricsDocument> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val lines = document.lines
+                if (lines.isEmpty()) return@runCatching document
+                if (lines.any { !it.romanized.isNullOrBlank() }) return@runCatching document
+
+                val romanized = romanizeViaGoogleFree(lines.map { it.text })
+                    ?: error("Romanization unavailable offline")
+                val updated = lines.mapIndexed { idx, line ->
+                    val r = romanized.getOrNull(idx)?.trim()
+                        ?.takeIf { it.isNotBlank() && !it.equals(line.text, ignoreCase = true) }
+                    line.copy(romanized = r)
+                }
+                document.copy(lines = updated)
+            }
+        }
     suspend fun translate(document: LyricsDocument, targetLanguageCode: String): Result<LyricsDocument> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -134,4 +150,26 @@ class LyricsTranslator @Inject constructor(
         }
         combined.split("\n")
     }.onFailure { Timber.w(it, "Google Translate free call failed") }.getOrNull()
+
+    private fun romanizeViaGoogleFree(lines: List<String>): List<String>? = runCatching {
+        val joined = lines.joinToString("\n")
+        val encoded = URLEncoder.encode(joined, "UTF-8")
+        val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=rm&q=$encoded"
+        val body = httpClient.newCall(Request.Builder().url(url).build()).execute().use { resp ->
+            if (!resp.isSuccessful) error("Romanize HTTP ${resp.code}")
+            resp.body?.string().orEmpty()
+        }
+        val root = json.parseToJsonElement(body) as JsonArray
+        val sentences = root[0] as JsonArray
+        val combined = buildString {
+            for (item in sentences) {
+                val arr = item as? JsonArray ?: continue
+                val rm = arr.getOrNull(3)?.jsonPrimitive?.contentOrNull
+                    ?: arr.getOrNull(2)?.jsonPrimitive?.contentOrNull
+                    ?: arr.getOrNull(0)?.jsonPrimitive?.contentOrNull
+                if (!rm.isNullOrEmpty()) append(rm)
+            }
+        }
+        combined.split("\n")
+    }.onFailure { Timber.d(it, "Romanize call skipped") }.getOrNull()
 }

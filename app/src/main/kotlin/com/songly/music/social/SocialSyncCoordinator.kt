@@ -3,13 +3,17 @@ package com.songly.music.social
 import android.content.Context
 import android.os.Build
 import android.os.SystemClock
+import android.provider.Settings
+import com.songly.music.BuildConfig
 import com.songly.music.core.database.UserPreferencesRepository
 import com.songly.music.core.model.AudioSourceType
 import com.songly.music.core.model.Track
+import com.songly.music.integrations.DeveloperTelemetry
 import com.songly.music.integrations.RemoteConfigManager
 import com.songly.music.playback.PlaybackCoordinator
 import com.songly.music.source.api.SourceRegistry
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.UUID
 import javax.inject.Inject
@@ -45,6 +49,8 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import org.json.JSONArray
+import org.json.JSONObject
 import timber.log.Timber
 
 enum class SyncRole {
@@ -65,7 +71,8 @@ data class SocialFeedMessage(
 data class PendingJoinRequest(
     val senderId: String,
     val name: String,
-    val requestedAtMs: Long
+    val requestedAtMs: Long,
+    val senderHandle: String = ""
 )
 
 data class EndedPartyPrompt(
@@ -104,6 +111,7 @@ data class SocialSyncUiState(
     val profile: SocialProfile = SocialProfile(),
     val isCheckingHandle: Boolean = false,
     val isRefreshingInbox: Boolean = false,
+    val handleMigrationConflict: Boolean = false,
     val friends: List<FriendRecord> = emptyList(),
     val incomingRequests: List<IncomingFriendRequest> = emptyList(),
     val incomingInvites: List<IncomingPartyInvite> = emptyList(),
@@ -123,7 +131,8 @@ class SocialSyncCoordinator @Inject constructor(
     private val notificationManager: SocialNotificationManager,
     private val prefsRepo: UserPreferencesRepository,
     private val lanDiscoveryManager: LanDiscoveryManager,
-    private val remoteConfigManager: RemoteConfigManager
+    private val remoteConfigManager: RemoteConfigManager,
+    private val developerTelemetry: DeveloperTelemetry
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -153,6 +162,15 @@ class SocialSyncCoordinator @Inject constructor(
     private val invitedHandlesMutable = LinkedHashSet<String>()
     private val hostBroadcastWakeSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     private val localSenderId: String = UUID.randomUUID().toString().take(12)
+    private val deviceHashHex: String by lazy {
+        val androidId = runCatching {
+            Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+        }.getOrNull().orEmpty()
+        val seed = androidId.ifBlank { persisted.profile.ownerId.ifBlank { defaultDeviceName() } }
+        MessageDigest.getInstance("SHA-256")
+            .digest("songly:dev:$seed".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+    }
     private var hostBroadcastJob: Job? = null
     private var guestControlObserverJob: Job? = null
     private var pingJob: Job? = null
@@ -204,6 +222,15 @@ class SocialSyncCoordinator @Inject constructor(
                     _uiState.update { it.copy(partyAudioOffsetMs = offsetMs) }
                 }
         }
+        scope.launch {
+            _uiState
+                .map { it.role != SyncRole.NONE && it.isConnected }
+                .distinctUntilChanged()
+                .collect { inActiveParty ->
+                    developerTelemetry.setPartySyncActive(inActiveParty)
+                }
+        }
+        migrateExistingHandleToD1IfNeeded()
     }
 
     fun defaultDeviceName(): String =
@@ -268,36 +295,47 @@ class SocialSyncCoordinator @Inject constructor(
         }
     }
 
+    private fun putRoomMemberDedupLocked(info: RoomMemberInfo) {
+        val normHandle = SocialHandleHelper.normalizeHandle(info.handle)
+        val idKey = info.senderId.ifBlank { normHandle.ifBlank { info.displayName } }
+        if (normHandle.isNotBlank()) {
+            roomMemberMap.entries.removeAll { (existingKey, existingInfo) ->
+                existingKey != idKey &&
+                    SocialHandleHelper.normalizeHandle(existingInfo.handle) == normHandle
+            }
+        }
+        roomMemberMap[idKey] = info
+    }
+
     private fun syncInRoomStateLocked(
         list: List<RoomMemberInfo>? = null
     ): Triple<List<String>, List<RoomMemberInfo>, Set<String>> {
         if (list != null) {
             roomMemberMap.clear()
-            onlineMembers.clear()
             list.forEach { info ->
-                val key = info.senderId.ifBlank { info.handle.ifBlank { info.displayName } }
-                val label = if (info.isHost && !info.displayName.endsWith("(Host)")) {
-                    "${info.displayName} (Host)"
-                } else {
-                    info.displayName
-                }
-                roomMemberMap[key] = info
-                if (label.isNotBlank()) onlineMembers.add(label)
+                putRoomMemberDedupLocked(info)
             }
+        } else {
+            val snapshot = roomMemberMap.values.toList()
+            roomMemberMap.clear()
+            snapshot.forEach { info ->
+                putRoomMemberDedupLocked(info)
+            }
+        }
+        onlineMembers.clear()
+        roomMemberMap.values.forEach { info ->
+            val label = if (info.isHost && !info.displayName.endsWith("(Host)")) {
+                "${info.displayName} (Host)"
+            } else {
+                info.displayName
+            }
+            if (label.isNotBlank()) onlineMembers.add(label)
         }
         val handles = roomMemberMap.values
             .mapNotNull { info -> SocialHandleHelper.normalizeHandle(info.handle).takeIf { it.isNotBlank() } }
-            .toMutableSet()
-        // Fallback name matching if a peer joined without setting @handle yet
-        val memberLabels = onlineMembers.map { it.removeSuffix(" (Host)").trim().lowercase() }.toSet()
-        persisted.friends.forEach { f ->
-            val fname = f.displayName.trim().lowercase()
-            if (fname.isNotBlank() && fname in memberLabels) {
-                handles.add(f.handle)
-            }
-        }
+            .toSet()
         invitedHandlesMutable.removeAll(handles)
-        return Triple(onlineMembers.toList(), roomMemberMap.values.toList(), handles.toSet())
+        return Triple(onlineMembers.toList(), roomMemberMap.values.toList(), handles)
     }
 
     fun dismissEndedPartyPrompt() {
@@ -383,12 +421,15 @@ class SocialSyncCoordinator @Inject constructor(
         val (updatedMembers, roomInfos, inRoomHandlesSnapshot, admittedSnapshot, invitedSnapshot) = synchronized(roomStateLock) {
             admittedGuestIds.add(req.senderId)
             confirmedGuestIds.remove(req.senderId)
-            onlineMembers.add(req.name)
-            roomMemberMap[req.senderId] = RoomMemberInfo(
-                senderId = req.senderId,
-                displayName = req.name,
-                handle = req.name.removePrefix("@").takeIf { it != req.name }.orEmpty(),
-                isHost = false
+            putRoomMemberDedupLocked(
+                RoomMemberInfo(
+                    senderId = req.senderId,
+                    displayName = req.name,
+                    handle = req.senderHandle.ifBlank {
+                        req.name.removePrefix("@").takeIf { it != req.name }.orEmpty()
+                    },
+                    isHost = false
+                )
             )
             val (m, r, h) = syncInRoomStateLocked()
             SyncRoomSnapshot(m, r, h, admittedGuestIds.toList(), invitedHandlesMutable.toSet())
@@ -554,6 +595,197 @@ class SocialSyncCoordinator @Inject constructor(
         evaluateInboxConnectionLifecycle(triggerCatchupPoll = enabled)
     }
 
+    private sealed interface D1ClaimOutcome {
+        data class Success(
+            val nextChangeAvailableAtMs: Long,
+            val hasRecoveryBlob: Boolean
+        ) : D1ClaimOutcome
+
+        data class Cooldown(
+            val nextChangeAvailableAtMs: Long,
+            val message: String
+        ) : D1ClaimOutcome
+
+        data class Error(
+            val code: String,
+            val message: String,
+            val isMigrationCollision: Boolean = false
+        ) : D1ClaimOutcome
+
+        data class NetworkError(val message: String) : D1ClaimOutcome
+    }
+
+    private data class D1LookupResult(
+        val exists: Boolean,
+        val handle: String,
+        val displayName: String,
+        val publicKeyB64: String,
+        val hasRecoveryBlob: Boolean
+    )
+
+    private fun handleApiBaseUrl(): String =
+        remoteConfigManager.config.value.handleApiBaseUrl.trim().trimEnd('/')
+            .ifBlank { BuildConfig.HANDLE_API_BASE_URL.trim().trimEnd('/') }
+
+    private fun formatRemainingCooldown(remainingMs: Long): String {
+        val totalMinutes = ((remainingMs.coerceAtLeast(60_000L)) / 60_000L).toInt()
+        val hours = totalMinutes / 60
+        val mins = totalMinutes % 60
+        return when {
+            hours > 0 && mins > 0 -> "${hours}h ${mins}m"
+            hours > 0 -> "${hours}h"
+            else -> "${mins.coerceAtLeast(1)}m"
+        }
+    }
+
+    private fun migrateExistingHandleToD1IfNeeded() {
+        val profile = persisted.profile
+        if (profile.handle.isBlank() || profile.migratedToD1) return
+        val cleanHandle = SocialHandleHelper.normalizeHandle(profile.handle)
+        if (!SocialHandleHelper.isValidHandle(cleanHandle)) return
+
+        scope.launch {
+            delay(1_200L)
+            val outcome = postHandleClaimToD1(
+                handle = cleanHandle,
+                ownerId = profile.ownerId.ifBlank { UUID.randomUUID().toString() },
+                displayName = profile.displayName.ifBlank { cleanHandle },
+                publicKeyB64 = profile.publicKeyB64,
+                privateKeyB64 = profile.privateKeyB64,
+                mode = "migration"
+            )
+            when (outcome) {
+                is D1ClaimOutcome.Success -> {
+                    synchronized(stateLock) {
+                        persisted = persisted.copy(
+                            profile = persisted.profile.copy(
+                                migratedToD1 = true,
+                                hasRecoveryPin = persisted.profile.hasRecoveryPin || outcome.hasRecoveryBlob
+                            )
+                        )
+                        savePersistedLocked()
+                    }
+                    publishSocialCollections()
+                }
+                is D1ClaimOutcome.Error -> {
+                    if (outcome.code == "taken" || outcome.isMigrationCollision) {
+                        _uiState.update {
+                            it.copy(
+                                handleMigrationConflict = true,
+                                statusMessage = "Another account claimed @$cleanHandle first — pick a free new @username in Profile once."
+                            )
+                        }
+                    }
+                }
+                else -> Unit // Retry quietly on next launch if offline
+            }
+        }
+    }
+
+    private fun postHandleClaimToD1(
+        handle: String,
+        ownerId: String,
+        displayName: String,
+        publicKeyB64: String,
+        privateKeyB64: String,
+        encryptedRecoveryBlob: String = "",
+        mode: String = "claim"
+    ): D1ClaimOutcome {
+        val base = handleApiBaseUrl()
+        if (!base.startsWith("https://")) {
+            return D1ClaimOutcome.NetworkError("Handle registry URL missing.")
+        }
+        val signedClaim = SocialCryptoIdentity.signClaim(
+            HandleClaimPayload(
+                handle = handle,
+                ownerId = ownerId,
+                displayName = displayName,
+                publicKeyB64 = publicKeyB64,
+                claimedAtMs = System.currentTimeMillis()
+            ),
+            privateKeyB64 = privateKeyB64
+        )
+        val bodyJson = JSONObject().apply {
+            put("handle", signedClaim.handle)
+            put("ownerId", signedClaim.ownerId)
+            put("displayName", signedClaim.displayName)
+            put("publicKeyB64", signedClaim.publicKeyB64)
+            put("signatureB64", signedClaim.signatureB64)
+            put("claimedAtMs", signedClaim.claimedAtMs)
+            put("deviceHash", deviceHashHex)
+            if (encryptedRecoveryBlob.isNotBlank()) {
+                put("encryptedRecoveryBlob", encryptedRecoveryBlob)
+            }
+            put("mode", mode)
+        }.toString()
+
+        return runCatching {
+            val req = Request.Builder()
+                .url("$base/handles/claim")
+                .header("Accept", "application/json")
+                .header("User-Agent", "Songly-Android/${BuildConfig.VERSION_NAME}")
+                .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            okHttpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val obj = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+                when {
+                    resp.isSuccessful && obj.optBoolean("ok", false) -> {
+                        D1ClaimOutcome.Success(
+                            nextChangeAvailableAtMs = obj.optLong("nextChangeAvailableAtMs", 0L),
+                            hasRecoveryBlob = obj.optBoolean("hasRecoveryBlob", false)
+                        )
+                    }
+                    resp.code == 429 || obj.optString("error") == "cooldown" -> {
+                        D1ClaimOutcome.Cooldown(
+                            nextChangeAvailableAtMs = obj.optLong("nextChangeAvailableAtMs", 0L),
+                            message = obj.optString(
+                                "message",
+                                "You can change your @username once every 24 hours."
+                            )
+                        )
+                    }
+                    resp.code in 400..499 -> {
+                        D1ClaimOutcome.Error(
+                            code = obj.optString("error", "rejected"),
+                            message = obj.optString("message", "Could not register @$handle."),
+                            isMigrationCollision = obj.optBoolean("isMigrationCollision", false)
+                        )
+                    }
+                    else -> D1ClaimOutcome.NetworkError("Registry temporarily unavailable (${resp.code}).")
+                }
+            }
+        }.getOrElse {
+            D1ClaimOutcome.NetworkError("Couldn't reach Songly handle server — check your internet.")
+        }
+    }
+
+    private fun lookupHandleInD1(handle: String): D1LookupResult? {
+        val base = handleApiBaseUrl()
+        if (!base.startsWith("https://")) return null
+        val enc = URLEncoder.encode(handle, "UTF-8")
+        return runCatching {
+            val req = Request.Builder()
+                .url("$base/handles/lookup?handle=$enc")
+                .header("Accept", "application/json")
+                .header("User-Agent", "Songly-Android/${BuildConfig.VERSION_NAME}")
+                .get()
+                .build()
+            okHttpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val obj = JSONObject(raw)
+                if (!resp.isSuccessful || !obj.optBoolean("ok", false)) return@use null
+                D1LookupResult(
+                    exists = obj.optBoolean("exists", false),
+                    handle = obj.optString("handle", handle),
+                    displayName = obj.optString("displayName", ""),
+                    publicKeyB64 = obj.optString("publicKeyB64", ""),
+                    hasRecoveryBlob = obj.optBoolean("hasRecoveryBlob", false)
+                )
+            }
+        }.getOrNull()
+    }
+
     fun claimUsername(rawHandle: String, rawDisplayName: String) {
         val cleanHandle = SocialHandleHelper.normalizeHandle(rawHandle)
         if (!SocialHandleHelper.isValidHandle(cleanHandle)) {
@@ -566,67 +798,280 @@ class SocialSyncCoordinator @Inject constructor(
             persisted.profile.displayName.ifBlank { cleanHandle }
         }
         val myProfile = persisted.profile
+        val nowMs = System.currentTimeMillis()
+        val isHandleRename = myProfile.handle.isNotBlank() && cleanHandle != myProfile.handle
+        if (isHandleRename && !_uiState.value.handleMigrationConflict && myProfile.nextHandleChangeAvailableAtMs > nowMs) {
+            val remaining = formatRemainingCooldown(myProfile.nextHandleChangeAvailableAtMs - nowMs)
+            _uiState.update {
+                it.copy(statusMessage = "Username locks for 24h after each change — wait $remaining before renaming.")
+            }
+            return
+        }
+
         val myOwnerId = myProfile.ownerId.ifBlank { UUID.randomUUID().toString() }
         val (myPub, myPriv) = if (myProfile.publicKeyB64.isNotBlank() && myProfile.privateKeyB64.isNotBlank()) {
             myProfile.publicKeyB64 to myProfile.privateKeyB64
         } else {
             SocialCryptoIdentity.generateKeyPair()
         }
+        val claimMode = if (_uiState.value.handleMigrationConflict) "migration_free" else "claim"
 
-        _uiState.update { it.copy(isCheckingHandle = true, statusMessage = "Checking @$cleanHandle availability…") }
+        _uiState.update { it.copy(isCheckingHandle = true, statusMessage = "Claiming @$cleanHandle globally…") }
         scope.launch {
-            val claimTopic = SocialHandleHelper.handleClaimNtfyTopic(cleanHandle)
-            val existingClaims = pollHandleClaims(claimTopic)
-            val conflict = existingClaims.firstOrNull { claim ->
-                claim.handle == cleanHandle && (
-                    (claim.publicKeyB64.isNotBlank() && claim.publicKeyB64 != myPub && SocialCryptoIdentity.verifyClaim(claim)) ||
-                        (claim.ownerId.isNotBlank() && claim.ownerId != myOwnerId && claim.publicKeyB64.isBlank())
+            when (val outcome = postHandleClaimToD1(
+                handle = cleanHandle,
+                ownerId = myOwnerId,
+                displayName = cleanName,
+                publicKeyB64 = myPub,
+                privateKeyB64 = myPriv,
+                mode = claimMode
+            )) {
+                is D1ClaimOutcome.Success -> {
+                    synchronized(stateLock) {
+                        persisted = persisted.copy(
+                            profile = persisted.profile.copy(
+                                handle = cleanHandle,
+                                displayName = cleanName,
+                                ownerId = myOwnerId,
+                                publicKeyB64 = myPub,
+                                privateKeyB64 = myPriv,
+                                hasRecoveryPin = persisted.profile.hasRecoveryPin || outcome.hasRecoveryBlob,
+                                nextHandleChangeAvailableAtMs = outcome.nextChangeAvailableAtMs,
+                                migratedToD1 = true
+                            )
+                        )
+                        savePersistedLocked()
+                    }
+                    // Also publish to legacy ntfy topic in background so v1.0.4 peers can still resolve cleanly
+                    val signedClaim = SocialCryptoIdentity.signClaim(
+                        HandleClaimPayload(
+                            handle = cleanHandle,
+                            ownerId = myOwnerId,
+                            displayName = cleanName,
+                            publicKeyB64 = myPub,
+                            claimedAtMs = System.currentTimeMillis()
+                        ),
+                        privateKeyB64 = myPriv
                     )
+                    runCatching {
+                        postNtfyMessage(
+                            SocialHandleHelper.handleClaimNtfyTopic(cleanHandle),
+                            SocialJson.encodeHandleClaim(signedClaim)
+                        )
+                    }
+                    closeInboxSocket()
+                    _uiState.update { it.copy(isCheckingHandle = false, handleMigrationConflict = false) }
+                    publishSocialCollections(
+                        status = if (isHandleRename || myProfile.handle.isBlank()) {
+                            "Permanent username @$cleanHandle claimed! Locks for 24 hours."
+                        } else {
+                            "Display name updated for @$cleanHandle!"
+                        }
+                    )
+                    evaluateInboxConnectionLifecycle(triggerCatchupPoll = true)
+                }
+                is D1ClaimOutcome.Cooldown -> {
+                    synchronized(stateLock) {
+                        persisted = persisted.copy(
+                            profile = persisted.profile.copy(
+                                nextHandleChangeAvailableAtMs = outcome.nextChangeAvailableAtMs
+                            )
+                        )
+                        savePersistedLocked()
+                    }
+                    _uiState.update { it.copy(isCheckingHandle = false) }
+                    publishSocialCollections(status = outcome.message)
+                }
+                is D1ClaimOutcome.Error -> {
+                    val suggestion = if (outcome.code == "taken") {
+                        " Try @${cleanHandle}_${Random.nextInt(10, 99)}"
+                    } else {
+                        ""
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isCheckingHandle = false,
+                            statusMessage = outcome.message + suggestion
+                        )
+                    }
+                }
+                is D1ClaimOutcome.NetworkError -> {
+                    _uiState.update {
+                        it.copy(isCheckingHandle = false, statusMessage = outcome.message)
+                    }
+                }
             }
-            if (conflict != null) {
-                _uiState.update {
-                    it.copy(
-                        isCheckingHandle = false,
-                        statusMessage = "@$cleanHandle is already taken! Try @${cleanHandle}_${Random.nextInt(10, 99)}"
+        }
+    }
+
+    fun setRecoveryPin(rawPin: String) {
+        val pin = rawPin.trim()
+        val myProfile = persisted.profile
+        if (myProfile.handle.isBlank() || myProfile.privateKeyB64.isBlank()) {
+            _uiState.update { it.copy(statusMessage = "Claim your @username first before setting a Recovery PIN.") }
+            return
+        }
+        if (pin.length !in 4..12) {
+            _uiState.update { it.copy(statusMessage = "Recovery PIN must be 4-12 characters.") }
+            return
+        }
+
+        _uiState.update { it.copy(isCheckingHandle = true, statusMessage = "Encrypting Recovery PIN locally…") }
+        scope.launch {
+            val encryptedBlob = runCatching {
+                SocialCryptoIdentity.encryptPrivateKeyWithPin(myProfile.privateKeyB64, pin)
+            }.getOrNull()
+            if (encryptedBlob.isNullOrBlank()) {
+                _uiState.update { it.copy(isCheckingHandle = false, statusMessage = "Could not encrypt key with PIN.") }
+                return@launch
+            }
+            when (val outcome = postHandleClaimToD1(
+                handle = myProfile.handle,
+                ownerId = myProfile.ownerId,
+                displayName = myProfile.displayName.ifBlank { myProfile.handle },
+                publicKeyB64 = myProfile.publicKeyB64,
+                privateKeyB64 = myProfile.privateKeyB64,
+                encryptedRecoveryBlob = encryptedBlob,
+                mode = "claim"
+            )) {
+                is D1ClaimOutcome.Success -> {
+                    synchronized(stateLock) {
+                        persisted = persisted.copy(
+                            profile = persisted.profile.copy(
+                                hasRecoveryPin = true,
+                                migratedToD1 = true
+                            )
+                        )
+                        savePersistedLocked()
+                    }
+                    _uiState.update { it.copy(isCheckingHandle = false) }
+                    publishSocialCollections(
+                        status = "Recovery PIN backed up! Keep your PIN safe to restore @${myProfile.handle} anytime."
                     )
+                }
+                is D1ClaimOutcome.Error -> {
+                    _uiState.update { it.copy(isCheckingHandle = false, statusMessage = outcome.message) }
+                }
+                is D1ClaimOutcome.Cooldown -> {
+                    _uiState.update { it.copy(isCheckingHandle = false, statusMessage = outcome.message) }
+                }
+                is D1ClaimOutcome.NetworkError -> {
+                    _uiState.update { it.copy(isCheckingHandle = false, statusMessage = outcome.message) }
+                }
+            }
+        }
+    }
+
+    fun restoreUsernameWithPin(rawHandle: String, rawPin: String) {
+        val cleanHandle = SocialHandleHelper.normalizeHandle(rawHandle)
+        val cleanPin = rawPin.trim()
+        if (!SocialHandleHelper.isValidHandle(cleanHandle)) {
+            _uiState.update { it.copy(statusMessage = "Enter a valid @username to restore.") }
+            return
+        }
+        if (cleanPin.length !in 4..12) {
+            _uiState.update { it.copy(statusMessage = "Enter your 4-12 character Recovery PIN.") }
+            return
+        }
+        val base = handleApiBaseUrl()
+        if (!base.startsWith("https://")) {
+            _uiState.update { it.copy(statusMessage = "Handle server unavailable.") }
+            return
+        }
+
+        _uiState.update { it.copy(isCheckingHandle = true, statusMessage = "Fetching backup for @$cleanHandle…") }
+        scope.launch {
+            val encHandle = URLEncoder.encode(cleanHandle, "UTF-8")
+            val fetchJson = runCatching {
+                val req = Request.Builder()
+                    .url("$base/handles/restore?handle=$encHandle")
+                    .header("Accept", "application/json")
+                    .header("User-Agent", "Songly-Android/${BuildConfig.VERSION_NAME}")
+                    .get()
+                    .build()
+                okHttpClient.newCall(req).execute().use { resp ->
+                    resp.code to (resp.body?.string().orEmpty())
+                }
+            }.getOrNull()
+
+            if (fetchJson == null) {
+                _uiState.update { it.copy(isCheckingHandle = false, statusMessage = "Couldn't reach server — check your internet.") }
+                return@launch
+            }
+            val (code, rawBody) = fetchJson
+            val obj = runCatching { JSONObject(rawBody) }.getOrNull() ?: JSONObject()
+            if (code == 404 || !obj.optBoolean("ok", false)) {
+                _uiState.update {
+                    it.copy(isCheckingHandle = false, statusMessage = obj.optString("message", "@$cleanHandle not found."))
+                }
+                return@launch
+            }
+            val blob = obj.optString("encryptedRecoveryBlob", "")
+            if (blob.isBlank()) {
+                _uiState.update {
+                    it.copy(isCheckingHandle = false, statusMessage = "@$cleanHandle doesn't have a Recovery PIN set.")
+                }
+                return@launch
+            }
+            val decryptedPriv = SocialCryptoIdentity.decryptPrivateKeyWithPin(blob, cleanPin)
+            if (decryptedPriv.isNullOrBlank()) {
+                _uiState.update {
+                    it.copy(isCheckingHandle = false, statusMessage = "Incorrect Recovery PIN for @$cleanHandle.")
                 }
                 return@launch
             }
 
-            val signedClaim = SocialCryptoIdentity.signClaim(
-                HandleClaimPayload(
-                    handle = cleanHandle,
-                    ownerId = myOwnerId,
-                    displayName = cleanName,
-                    publicKeyB64 = myPub,
-                    claimedAtMs = System.currentTimeMillis()
-                ),
-                privateKeyB64 = myPriv
-            )
-            val payload = SocialJson.encodeHandleClaim(signedClaim)
-            val published = postNtfyMessage(claimTopic, payload)
-            synchronized(stateLock) {
-                persisted = persisted.copy(
-                    profile = persisted.profile.copy(
-                        handle = cleanHandle,
-                        displayName = cleanName,
-                        ownerId = myOwnerId,
-                        publicKeyB64 = myPub,
-                        privateKeyB64 = myPriv
-                    )
-                )
-                savePersistedLocked()
-            }
-            closeInboxSocket()
-            _uiState.update { it.copy(isCheckingHandle = false) }
-            publishSocialCollections(
-                status = if (published) {
-                    "Unique username @$cleanHandle claimed!"
-                } else {
-                    "Saved @$cleanHandle locally (offline — will sync once online)"
+            val restoredPub = obj.optString("publicKeyB64", "")
+            val restoredDisplayName = obj.optString("displayName", cleanHandle).ifBlank { cleanHandle }
+            val proofProbe = SocialCryptoIdentity.signText("RESTORE|$cleanHandle", decryptedPriv)
+            if (!SocialCryptoIdentity.verifyText("RESTORE|$cleanHandle", proofProbe, restoredPub)) {
+                _uiState.update {
+                    it.copy(isCheckingHandle = false, statusMessage = "Recovered key did not match @$cleanHandle identity.")
                 }
-            )
-            evaluateInboxConnectionLifecycle(triggerCatchupPoll = true)
+                return@launch
+            }
+
+            val restoredOwnerId = persisted.profile.ownerId.ifBlank { UUID.randomUUID().toString() }
+            when (val outcome = postHandleClaimToD1(
+                handle = cleanHandle,
+                ownerId = restoredOwnerId,
+                displayName = restoredDisplayName,
+                publicKeyB64 = restoredPub,
+                privateKeyB64 = decryptedPriv,
+                encryptedRecoveryBlob = blob,
+                mode = "restore"
+            )) {
+                is D1ClaimOutcome.Success -> {
+                    synchronized(stateLock) {
+                        persisted = persisted.copy(
+                            profile = persisted.profile.copy(
+                                handle = cleanHandle,
+                                displayName = restoredDisplayName,
+                                ownerId = restoredOwnerId,
+                                publicKeyB64 = restoredPub,
+                                privateKeyB64 = decryptedPriv,
+                                hasRecoveryPin = true,
+                                nextHandleChangeAvailableAtMs = outcome.nextChangeAvailableAtMs,
+                                migratedToD1 = true
+                            )
+                        )
+                        savePersistedLocked()
+                    }
+                    closeInboxSocket()
+                    _uiState.update { it.copy(isCheckingHandle = false, handleMigrationConflict = false) }
+                    publishSocialCollections(status = "Welcome back @$cleanHandle! Account restored on this device.")
+                    evaluateInboxConnectionLifecycle(triggerCatchupPoll = true)
+                }
+                is D1ClaimOutcome.Error -> {
+                    _uiState.update { it.copy(isCheckingHandle = false, statusMessage = outcome.message) }
+                }
+                is D1ClaimOutcome.Cooldown -> {
+                    _uiState.update { it.copy(isCheckingHandle = false, statusMessage = outcome.message) }
+                }
+                is D1ClaimOutcome.NetworkError -> {
+                    _uiState.update { it.copy(isCheckingHandle = false, statusMessage = outcome.message) }
+                }
+            }
         }
     }
 
@@ -653,12 +1098,26 @@ class SocialSyncCoordinator @Inject constructor(
 
         _uiState.update { it.copy(statusMessage = "Sending friend request to @$targetHandle…") }
         scope.launch {
-            val resolvedClaim = pollHandleClaims(SocialHandleHelper.handleClaimNtfyTopic(targetHandle))
-                .lastOrNull {
-                    it.handle == targetHandle && (it.publicKeyB64.isBlank() || SocialCryptoIdentity.verifyClaim(it))
+            val d1Lookup = lookupHandleInD1(targetHandle)
+            val legacyClaim = if (d1Lookup == null || !d1Lookup.exists) {
+                pollHandleClaims(SocialHandleHelper.handleClaimNtfyTopic(targetHandle))
+                    .lastOrNull {
+                        it.handle == targetHandle && (it.publicKeyB64.isBlank() || SocialCryptoIdentity.verifyClaim(it))
+                    }
+            } else {
+                null
+            }
+            if (d1Lookup != null && !d1Lookup.exists && legacyClaim == null) {
+                _uiState.update {
+                    it.copy(statusMessage = "No user found with @$targetHandle — check spelling or ask them to claim it first.")
                 }
-            val resolvedDisplayName = resolvedClaim?.displayName?.takeIf { it.isNotBlank() } ?: "@$targetHandle"
-            val resolvedPubKey = resolvedClaim?.publicKeyB64.orEmpty()
+                return@launch
+            }
+            val resolvedDisplayName = d1Lookup?.takeIf { it.exists }?.displayName?.takeIf { it.isNotBlank() }
+                ?: legacyClaim?.displayName?.takeIf { it.isNotBlank() }
+                ?: "@$targetHandle"
+            val resolvedPubKey = d1Lookup?.takeIf { it.exists }?.publicKeyB64?.takeIf { it.isNotBlank() }
+                ?: legacyClaim?.publicKeyB64.orEmpty()
 
             val envelope = SocialInboxEnvelope(
                 id = UUID.randomUUID().toString(),
@@ -1329,12 +1788,13 @@ class SocialSyncCoordinator @Inject constructor(
                     val wasAlreadyMember = synchronized(roomStateLock) { guestId in roomMemberMap }
                     val (memberList, roomInfos, inRoomHandlesSnap, admittedSnapshot, invitedSnap) = synchronized(roomStateLock) {
                         admittedGuestIds.add(guestId)
-                        onlineMembers.add(guestName)
-                        roomMemberMap[guestId] = RoomMemberInfo(
-                            senderId = guestId,
-                            displayName = guestName,
-                            handle = guestHandle,
-                            isHost = false
+                        putRoomMemberDedupLocked(
+                            RoomMemberInfo(
+                                senderId = guestId,
+                                displayName = guestName,
+                                handle = guestHandle,
+                                isHost = false
+                            )
                         )
                         val (m, r, h) = syncInRoomStateLocked()
                         SyncRoomSnapshot(m, r, h, admittedGuestIds.toList(), invitedHandlesMutable.toSet())
@@ -1426,7 +1886,8 @@ class SocialSyncCoordinator @Inject constructor(
                         val req = PendingJoinRequest(
                             senderId = guestId,
                             name = guestName,
-                            requestedAtMs = System.currentTimeMillis()
+                            requestedAtMs = System.currentTimeMillis(),
+                            senderHandle = guestHandle
                         )
                         _uiState.update {
                             it.copy(
@@ -2281,10 +2742,11 @@ class SocialSyncCoordinator @Inject constructor(
             envelope
         }
         val payload = SocialJson.encodeInbox(signed)
+        val d1Ok = postD1InboxMessage(targetHandle, signed.id, payload)
         val cfOk = postCloudflareInboxMessage(targetHandle, payload)
         val ntfyOk = postNtfyMessage(SocialHandleHelper.inboxNtfyTopic(targetHandle), payload)
         val mqttOk = publishOneShotMqtt(SocialHandleHelper.inboxMqttTopic(targetHandle), payload)
-        return cfOk || ntfyOk || mqttOk
+        return d1Ok || cfOk || ntfyOk || mqttOk
     }
 
     private fun publishOneShotMqtt(topic: String, payload: String): Boolean {
@@ -2671,6 +3133,75 @@ class SocialSyncCoordinator @Inject constructor(
         }
     }
 
+    private fun postD1InboxMessage(targetHandle: String, messageId: String, payload: String): Boolean {
+        val base = handleApiBaseUrl()
+        if (!base.startsWith("https://")) return false
+        val jsonBody = JSONObject().apply {
+            put("targetHandle", targetHandle)
+            put("messageId", messageId.ifBlank { UUID.randomUUID().toString() })
+            put("payloadJson", payload)
+        }.toString()
+        return runCatching {
+            val req = Request.Builder()
+                .url("$base/inbox")
+                .header("Accept", "application/json")
+                .header("User-Agent", "Songly-Android/${BuildConfig.VERSION_NAME}")
+                .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            okHttpClient.newCall(req).execute().use { it.isSuccessful }
+        }.getOrDefault(false)
+    }
+
+    private fun pollD1Inbox(handle: String, nowMs: Long) {
+        val base = handleApiBaseUrl()
+        if (!base.startsWith("https://")) return
+        val enc = URLEncoder.encode(handle, "UTF-8")
+        val bodyStr = runCatching {
+            val req = Request.Builder()
+                .url("$base/inbox?handle=$enc")
+                .header("Accept", "application/json")
+                .header("User-Agent", "Songly-Android/${BuildConfig.VERSION_NAME}")
+                .get()
+                .build()
+            okHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                resp.body?.string()
+            }
+        }.getOrNull() ?: return
+
+        val ackIds = ArrayList<String>()
+        runCatching {
+            val root = JSONObject(bodyStr)
+            if (!root.optBoolean("ok", false)) return
+            val arr = root.optJSONArray("messages") ?: return
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val id = item.optString("id", "")
+                val msg = item.optString("payloadJson", "")
+                if (id.isNotBlank()) ackIds += id
+                val env = SocialJson.decodeInboxOrNull(msg) ?: continue
+                val fresh = env.type != "PARTY_INVITE" || (nowMs - env.sentAtMs) <= 2 * 3_600_000L
+                if (fresh) {
+                    handleIncomingSocialPayload(msg, notifyUser = persisted.profile.notificationsEnabled)
+                }
+            }
+        }
+        if (ackIds.isNotEmpty()) {
+            runCatching {
+                val ackJson = JSONObject().apply {
+                    put("action", "ack")
+                    put("handle", handle)
+                    put("ids", JSONArray(ackIds))
+                }.toString()
+                val req = Request.Builder()
+                    .url("$base/inbox")
+                    .post(ackJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+                okHttpClient.newCall(req).execute().close()
+            }
+        }
+    }
+
     private fun postCloudflareInboxMessage(targetHandle: String, payload: String): Boolean {
         val base = cloudflareHttpRelayBase() ?: return false
         val topicHash = SocialHandleHelper.inboxNtfyTopic(targetHandle)
@@ -2684,6 +3215,7 @@ class SocialSyncCoordinator @Inject constructor(
     }
 
     private fun pollCloudflareInbox(handle: String, nowMs: Long) {
+        pollD1Inbox(handle, nowMs)
         val base = cloudflareHttpRelayBase() ?: return
         val topicHash = SocialHandleHelper.inboxNtfyTopic(handle)
         val raw = runCatching {

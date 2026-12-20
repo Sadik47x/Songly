@@ -781,7 +781,7 @@ class SonglyDspAudioProcessor(
         bassMeterSumSquares += rms * rms * frameCount
         if (bassMeterSamplesAccumulated >= (sampleRate / 24).coerceAtLeast(512)) {
             val blockRms = sqrt((bassMeterSumSquares / bassMeterSamplesAccumulated).coerceAtLeast(0.0)).toFloat()
-            dspController.publishBassLevel((blockRms * 3.1f).coerceIn(0f, 1f))
+            dspController.publishBassLevel((blockRms * 3.85f).coerceIn(0f, 1f))
             bassMeterSamplesAccumulated = 0
             bassMeterSumSquares = 0.0
         }

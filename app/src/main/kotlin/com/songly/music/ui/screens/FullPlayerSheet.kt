@@ -111,6 +111,7 @@ import com.songly.music.ai.LyricsShareCardRenderer
 import com.songly.music.core.model.AudioSourceType
 import com.songly.music.core.model.DownloadEntry
 import com.songly.music.core.model.DownloadStatus
+import com.songly.music.core.model.LyricsDocument
 import com.songly.music.core.model.PlaybackUiState
 import com.songly.music.core.model.RepeatMode
 import com.songly.music.core.model.Track
@@ -158,6 +159,11 @@ fun FullPlayerSheet(
     onAddToPlaylist: (Track) -> Unit,
     onRefreshLyrics: () -> Unit,
     onTranslateLyrics: () -> Unit,
+    onToggleLyricsRomanize: () -> Unit = {},
+    onToggleLyricsLargeText: () -> Unit = {},
+    onOpenLyricsSources: () -> Unit = {},
+    onSelectLyricsSource: (LyricsDocument) -> Unit = {},
+    onSearchManualLyrics: (String, String) -> Unit = { _, _ -> },
     onAdjustLyricsOffset: (Long) -> Unit,
     onResetLyricsOffset: () -> Unit,
     onOpenAudioLab: () -> Unit,
@@ -389,34 +395,56 @@ fun FullPlayerSheet(
                             modifier = Modifier.size(squareSize),
                             contentAlignment = Alignment.Center
                         ) {
-                            if (smoothedBass > 0.02f) {
-                                val glowAlpha = (0.14f + smoothedBass * 0.36f).coerceIn(0f, 0.52f)
+                            if (beatGlowEnabled && smoothedBass > 0.015f) {
+                                val coreAlpha = (0.34f + smoothedBass * 0.50f).coerceIn(0f, 0.86f)
+                                val midAlpha = (0.24f + smoothedBass * 0.42f).coerceIn(0f, 0.68f)
                                 Box(
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .graphicsLayer {
-                                            val sc = 1.01f + smoothedBass * 0.07f
+                                            val sc = 1.16f + smoothedBass * 0.14f
                                             scaleX = sc
                                             scaleY = sc
                                         }
                                         .background(
                                             brush = Brush.radialGradient(
-                                                colors = listOf(
-                                                    accentColor.copy(alpha = glowAlpha),
-                                                    accentColor.copy(alpha = glowAlpha * 0.35f),
-                                                    Color.Transparent
-                                                )
+                                                0.0f to accentColor.copy(alpha = coreAlpha),
+                                                0.58f to accentColor.copy(alpha = midAlpha),
+                                                0.84f to accentColor.copy(alpha = midAlpha * 0.38f),
+                                                1.0f to Color.Transparent
                                             ),
-                                            shape = RoundedCornerShape(34.dp)
+                                            shape = RoundedCornerShape(44.dp)
                                         )
                                 )
                             }
-                            ArtworkCover(
-                                artworkUrl = track.artworkUrl,
-                                contentDescription = track.title,
-                                modifier = Modifier.fillMaxSize(0.95f),
-                                cornerRadius = 26.dp
-                            )
+                            Surface(
+                                shape = RoundedCornerShape(26.dp),
+                                color = Color.Transparent,
+                                border = if (beatGlowEnabled && smoothedBass > 0.02f) {
+                                    BorderStroke(
+                                        width = (1.dp + (smoothedBass * 2.5f).dp),
+                                        color = accentColor.copy(alpha = (0.22f + smoothedBass * 0.62f).coerceIn(0f, 0.86f))
+                                    )
+                                } else {
+                                    null
+                                },
+                                modifier = Modifier
+                                    .fillMaxSize(0.88f)
+                                    .graphicsLayer {
+                                        if (beatGlowEnabled && smoothedBass > 0.02f) {
+                                            val artPulse = 1f + smoothedBass * 0.028f
+                                            scaleX = artPulse
+                                            scaleY = artPulse
+                                        }
+                                    }
+                            ) {
+                                ArtworkCover(
+                                    artworkUrl = track.artworkUrl,
+                                    contentDescription = track.title,
+                                    modifier = Modifier.fillMaxSize(),
+                                    cornerRadius = 26.dp
+                                )
+                            }
                         }
                     }
                     PlayerViewMode.QUEUE -> {
@@ -660,11 +688,18 @@ fun FullPlayerSheet(
                     PlayerViewMode.LYRICS -> {
                         SyncedLyricsPanel(
                             lyricsState = lyricsState,
+                            trackTitle = track.title,
+                            trackArtist = track.artist,
                             positionMs = playbackState.positionMs,
                             liquidGlass = liquidGlass,
                             onSeekTo = { ms -> if (!isPartyControlLocked) onSeekTo(ms) },
                             onRefresh = onRefreshLyrics,
                             onTranslate = onTranslateLyrics,
+                            onToggleRomanize = onToggleLyricsRomanize,
+                            onToggleLargeText = onToggleLyricsLargeText,
+                            onOpenSources = onOpenLyricsSources,
+                            onSelectSource = onSelectLyricsSource,
+                            onSearchManual = onSearchManualLyrics,
                             onAdjustOffset = onAdjustLyricsOffset,
                             onResetOffset = onResetLyricsOffset,
                             onShareLyricsLines = { lines -> selectedLyricsForShare = lines }

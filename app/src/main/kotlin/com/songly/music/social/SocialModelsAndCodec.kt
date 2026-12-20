@@ -17,7 +17,10 @@ data class SocialProfile(
     val ownerId: String = "",
     val publicKeyB64: String = "",
     val privateKeyB64: String = "",
-    val notificationsEnabled: Boolean = true
+    val notificationsEnabled: Boolean = true,
+    val hasRecoveryPin: Boolean = false,
+    val nextHandleChangeAvailableAtMs: Long = 0L,
+    val migratedToD1: Boolean = false
 )
 
 @Serializable

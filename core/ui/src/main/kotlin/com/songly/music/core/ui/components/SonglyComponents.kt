@@ -60,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import com.songly.music.core.model.ArtworkUrlUpgrader
 import com.songly.music.core.model.AudioBadge
 import com.songly.music.core.model.AudioSourceType
 import com.songly.music.core.model.DownloadEntry
@@ -97,7 +98,7 @@ fun ArtworkCover(
         )
         if (!artworkUrl.isNullOrBlank()) {
             AsyncImage(
-                model = artworkUrl,
+                model = ArtworkUrlUpgrader.upgrade(artworkUrl) ?: artworkUrl,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.matchParentSize()

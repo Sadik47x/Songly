@@ -156,4 +156,21 @@ class SyncSecurityTest {
         assertEquals(10_220L, decision.targetPositionMs)
         assertEquals(120L, decision.driftMs)
     }
+
+    @Test
+    fun `recovery pin encrypts private key zero-knowledge and rejects wrong pin`() {
+        val (pub, priv) = SocialCryptoIdentity.generateKeyPair()
+        val encryptedBlob = SocialCryptoIdentity.encryptPrivateKeyWithPin(priv, "492018")
+        assertTrue(encryptedBlob.contains("\"ct\""))
+        assertTrue(!encryptedBlob.contains(priv))
+
+        val restored = SocialCryptoIdentity.decryptPrivateKeyWithPin(encryptedBlob, "492018")
+        assertEquals(priv, restored)
+
+        val sig = SocialCryptoIdentity.signText("RESTORE|sadik_07", restored!!)
+        assertTrue(SocialCryptoIdentity.verifyText("RESTORE|sadik_07", sig, pub))
+
+        val wrong = SocialCryptoIdentity.decryptPrivateKeyWithPin(encryptedBlob, "000000")
+        assertEquals(null, wrong)
+    }
 }

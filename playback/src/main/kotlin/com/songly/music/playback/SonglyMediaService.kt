@@ -218,6 +218,11 @@ class SonglyMediaService : MediaLibraryService() {
             }
         }
         mainScope.launch {
+            dspController.playerGlowObserved.collect {
+                syncAudioOffloadPolicy()
+            }
+        }
+        mainScope.launch {
             dspController.autoCutMixConfig.collect { cfg ->
                 if (cfg.enabled) {
                     crossmixScheduler.onPlaybackStateOrQueueChanged()

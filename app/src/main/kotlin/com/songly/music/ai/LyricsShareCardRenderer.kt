@@ -17,6 +17,7 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
 import androidx.core.content.FileProvider
+import com.songly.music.core.model.ArtworkUrlUpgrader
 import com.songly.music.core.model.Track
 import java.io.File
 import java.io.FileOutputStream
@@ -107,14 +108,24 @@ object LyricsShareCardRenderer {
         }.getOrNull()
     }
 
-    private fun fetchBitmapSafe(rawUrl: String): Bitmap? = runCatching {
-        val conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 4_000
-            readTimeout = 5_000
-            instanceFollowRedirects = true
+    private fun fetchBitmapSafe(rawUrl: String): Bitmap? {
+        for (candidate in ArtworkUrlUpgrader.candidateUrls(rawUrl)) {
+            val bmp = runCatching {
+                val conn = (URL(candidate).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 4_000
+                    readTimeout = 5_000
+                    instanceFollowRedirects = true
+                }
+                if (conn.responseCode in 200..299) {
+                    conn.inputStream.use { stream -> BitmapFactory.decodeStream(stream) }
+                } else {
+                    null
+                }
+            }.getOrNull()
+            if (bmp != null) return bmp
         }
-        conn.inputStream.use { stream -> BitmapFactory.decodeStream(stream) }
-    }.getOrNull()
+        return null
+    }
 
     private fun drawLyricsPoster(
         track: Track,
@@ -206,31 +217,42 @@ object LyricsShareCardRenderer {
         }
         canvas.drawText("“", artLeft, artTop + artSize + 132f, quotePaint)
 
-        // Lyric Lines Multi-line Layout
-        val lyricText = lines.joinToString("\n\n")
-        val lyricSize = when {
-            lyricText.length > 150 -> 48f
-            lyricText.length > 95 -> 56f
-            else -> 64f
-        }
-        val lyricPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = theme.textColor
-            textSize = lyricSize
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        }
+        // Lyric Lines Multi-line Auto-Fit Layout (prevents any overlap over footer watermark)
+        val availTop = artTop + artSize + 160f
+        val availBottom = cardBottom - 166f
+        val maxAvailHeight = (availBottom - availTop).toInt().coerceAtLeast(180)
         val lyricLayoutWidth = (cardWidth - 124).coerceAtLeast(300)
-        val layout = StaticLayout.Builder
-            .obtain(lyricText, 0, lyricText.length, lyricPaint, lyricLayoutWidth)
-            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-            .setLineSpacing(10f, 1.15f)
-            .setMaxLines(12)
-            .setEllipsize(TextUtils.TruncateAt.END)
-            .build()
 
-        val availTop = artTop + artSize + 168f
-        val availBottom = cardBottom - 164f
-        val verticalOffset = availTop + ((availBottom - availTop - layout.height).coerceAtLeast(0f) / 2f)
+        val candidates = listOf(
+            Triple("\n\n", 60f, 1.15f),
+            Triple("\n\n", 52f, 1.13f),
+            Triple("\n\n", 45f, 1.11f),
+            Triple("\n", 44f, 1.15f),
+            Triple("\n", 38f, 1.12f),
+            Triple("\n", 34f, 1.10f)
+        )
+        var chosenLayout: StaticLayout? = null
+        for ((sep, sizePx, mult) in candidates) {
+            val textCandidate = lines.joinToString(sep)
+            val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = theme.textColor
+                textSize = sizePx
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            }
+            val built = StaticLayout.Builder
+                .obtain(textCandidate, 0, textCandidate.length, paint, lyricLayoutWidth)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setLineSpacing(8f, mult)
+                .setMaxLines(14)
+                .setEllipsize(TextUtils.TruncateAt.END)
+                .build()
+            chosenLayout = built
+            if (built.height <= maxAvailHeight) break
+        }
+        val layout = chosenLayout!!
+        val verticalOffset = availTop + ((maxAvailHeight - layout.height).coerceAtLeast(0) / 2f)
         canvas.save()
+        canvas.clipRect(artLeft - 4f, availTop, cardRight - 58f, availBottom)
         canvas.translate(artLeft, verticalOffset)
         layout.draw(canvas)
         canvas.restore()

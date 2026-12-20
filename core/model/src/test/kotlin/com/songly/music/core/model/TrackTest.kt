@@ -43,4 +43,25 @@ class TrackTest {
         assertEquals("GLOBAL", ChartRegions.resolveEffectiveCode("global", "IN"))
         assertEquals("Bangladesh", ChartRegions.find("BD").displayName)
     }
+
+    @Test
+    fun `artworkUrlUpgrader rewrites Google, MZStatic, Saavn, and ytimg URLs cleanly`() {
+        assertEquals(
+            "https://lh3.googleusercontent.com/abc=w1200-h1200-l95-rj",
+            ArtworkUrlUpgrader.upgrade("https://lh3.googleusercontent.com/abc=w226-h226-l90-rj")
+        )
+        assertEquals(
+            "https://is1-ssl.mzstatic.com/image/thumb/100x100bb/1200x1200bb.jpg",
+            ArtworkUrlUpgrader.upgrade("https://is1-ssl.mzstatic.com/image/thumb/100x100bb/100x100bb.jpg")
+        )
+        assertEquals(
+            "https://c.saavncdn.com/123/song_500x500.jpg",
+            ArtworkUrlUpgrader.upgrade("https://c.saavncdn.com/123/song_150x150.jpg")
+        )
+        val ytCandidates = ArtworkUrlUpgrader.candidateUrls("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
+        assertEquals("https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg", ytCandidates[0])
+        assertEquals("https://i.ytimg.com/vi/dQw4w9WgXcQ/hq720.jpg", ytCandidates[1])
+        assertEquals("https://i.ytimg.com/vi/dQw4w9WgXcQ/sddefault.jpg", ytCandidates[2])
+        assertEquals("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", ytCandidates[3])
+    }
 }

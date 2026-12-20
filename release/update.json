@@ -1,9 +1,9 @@
 {
-  "latestVersionCode": 6,
-  "latestVersionName": "1.0.4",
-  "minVersionCode": 6,
+  "latestVersionCode": 7,
+  "latestVersionName": "1.0.5",
+  "minVersionCode": 7,
   "force": true,
-  "apkUrl": "https://github.com/Sadik47x/Songly/releases/download/v1.0.4/Songly-v1.0.4.apk",
+  "apkUrl": "https://github.com/Sadik47x/Songly/releases/download/v1.0.5/Songly-v1.0.5.apk",
   "releaseUrl": "https://github.com/Sadik47x/Songly/releases/latest",
-  "notes": "Low-latency Cloudflare + Wi-Fi Direct Party Sync, in-room friend invites, fixed shared controls & launch Force Update, Slowed+Reverb/8D/Karaoke DSP, Beat Glow, Lyrics Story Cards & Voice Search."
+  "notes": "Fixed Beat Glow (auto-offload disable + bright outer aura), 4K/Ultra-HD album art & layered Home banners, permanent Cloudflare D1 @username registry with Recovery PIN + 24h cooldown + silent auto-migration, Lyrics Engine v2 (YouTube Official, Captions, YouLyPlus, Paxsenix, source switcher & manual search), Lyrics Story Card overlap fix, and clean Party Sync room headers & member cards."
 }

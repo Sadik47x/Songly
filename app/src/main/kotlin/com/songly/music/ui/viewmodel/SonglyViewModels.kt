@@ -121,6 +121,72 @@ class PlaybackViewModel @Inject constructor(
         viewModelScope.launch { loadLyricsForTrack(track, forceRefresh = true) }
     }
 
+    fun loadAllLyricsSources() {
+        val track = uiState.value.currentTrack ?: return
+        val current = _lyricsState.value
+        if (current.alternatives.size > 1) return
+        viewModelScope.launch {
+            val all = lyricsRepository.fetchAllSources(track)
+            if (all.isNotEmpty()) {
+                val merged = (listOfNotNull(current.document) + all)
+                    .distinctBy { "${it.providerName}|${it.isSynced}|${it.lines.size}" }
+                _lyricsState.value = _lyricsState.value.copy(alternatives = merged)
+            }
+        }
+    }
+
+    fun selectLyricsSource(doc: com.songly.music.core.model.LyricsDocument) {
+        viewModelScope.launch {
+            lyricsRepository.selectAlternative(doc)
+            _lyricsState.value = _lyricsState.value.copy(
+                document = doc,
+                error = null
+            )
+        }
+    }
+
+    fun searchManualLyrics(title: String, artist: String) {
+        val track = uiState.value.currentTrack ?: return
+        viewModelScope.launch {
+            _lyricsState.value = _lyricsState.value.copy(isSearchingManual = true)
+            val hits = lyricsRepository.searchManual(track.id, title, artist)
+            _lyricsState.value = _lyricsState.value.copy(
+                isSearchingManual = false,
+                manualSearchResults = hits
+            )
+        }
+    }
+
+    fun toggleLyricsRomanize() {
+        val curr = _lyricsState.value
+        val doc = curr.document ?: return
+        val wantOn = !curr.showRomanized
+        if (!wantOn) {
+            _lyricsState.value = curr.copy(showRomanized = false)
+            return
+        }
+        if (doc.lines.any { !it.romanized.isNullOrBlank() }) {
+            _lyricsState.value = curr.copy(showRomanized = true)
+            return
+        }
+        viewModelScope.launch {
+            _lyricsState.value = curr.copy(isTranslating = true)
+            val res = lyricsRepository.romanize(doc)
+            _lyricsState.value = res.fold(
+                onSuccess = { romDoc ->
+                    _lyricsState.value.copy(document = romDoc, showRomanized = true, isTranslating = false)
+                },
+                onFailure = {
+                    _lyricsState.value.copy(showRomanized = true, isTranslating = false)
+                }
+            )
+        }
+    }
+
+    fun toggleLyricsLargeText() {
+        _lyricsState.value = _lyricsState.value.copy(largeText = !_lyricsState.value.largeText)
+    }
+
     fun translateLyrics() {
         val doc = _lyricsState.value.document ?: return
         viewModelScope.launch {
@@ -192,7 +258,7 @@ class PlaybackViewModel @Inject constructor(
     fun setSleepAfterCurrentTrack(enabled: Boolean) = coordinator.setSleepAfterCurrentTrack(enabled)
     fun cancelSleepTimer() = coordinator.cancelSleepTimer()
     fun setPlayerGlowObserved(observed: Boolean) {
-        dspController.isPlayerGlowObserved = observed
+        dspController.setPlayerGlowObserved(observed)
     }
     fun setSlowedReverbEnabled(enabled: Boolean) = dspController.setSlowedReverbEnabled(enabled)
     fun setEightDEnabled(enabled: Boolean) = dspController.setEightDEnabled(enabled)
@@ -1764,6 +1830,8 @@ class SocialSyncViewModel @Inject constructor(
     fun skipRoomPrevious() = coordinator.skipRoomPrevious()
     fun seekRoomTo(positionMs: Long) = coordinator.seekRoomTo(positionMs)
     fun claimUsername(handle: String, displayName: String) = coordinator.claimUsername(handle, displayName)
+    fun setRecoveryPin(pin: String) = coordinator.setRecoveryPin(pin)
+    fun restoreUsernameWithPin(handle: String, pin: String) = coordinator.restoreUsernameWithPin(handle, pin)
     fun sendFriendRequest(handle: String) = coordinator.sendFriendRequest(handle)
     fun acceptFriendRequest(handle: String) = coordinator.acceptFriendRequest(handle)
     fun declineFriendRequest(handle: String) = coordinator.declineFriendRequest(handle)

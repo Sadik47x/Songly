@@ -48,18 +48,27 @@ android {
         applicationId = "com.songly.music"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.0.4"
+        versionCode = 7
+        versionName = "1.0.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("String", "UPDATE_MANIFEST_URL", configString("UPDATE_MANIFEST_URL"))
-        buildConfigField("String", "TELEMETRY_ENDPOINT", configString("TELEMETRY_ENDPOINT"))
+        buildConfigField(
+            "String",
+            "TELEMETRY_ENDPOINT",
+            configString("TELEMETRY_ENDPOINT", "https://applix-store.pages.dev/api/analytics/event")
+        )
         buildConfigField("String", "FEEDBACK_URL", configString("FEEDBACK_URL"))
         buildConfigField(
             "String",
             "CLOUD_FEEDBACK_URL",
             configString("CLOUD_FEEDBACK_URL", "https://applix-store.pages.dev/api/feedback")
+        )
+        buildConfigField(
+            "String",
+            "HANDLE_API_BASE_URL",
+            configString("HANDLE_API_BASE_URL", "https://applix-store.pages.dev/api")
         )
         buildConfigField(
             "String",

@@ -16,6 +16,11 @@ import timber.log.Timber
 
 data class LyricsState(
     val document: LyricsDocument? = null,
+    val alternatives: List<LyricsDocument> = emptyList(),
+    val manualSearchResults: List<LyricsDocument> = emptyList(),
+    val isSearchingManual: Boolean = false,
+    val showRomanized: Boolean = false,
+    val largeText: Boolean = false,
     val offsetMs: Long = 0L,
     val isLoading: Boolean = false,
     val isTranslating: Boolean = false,
@@ -23,7 +28,8 @@ data class LyricsState(
 )
 
 /**
- * Orchestrates offline Room caching + multi-provider lyrics racing + per-song sync offsets.
+ * Orchestrates offline Room caching, multi-provider lyrics racing, alternative source switching,
+ * manual search fallback, and per-song sync offsets.
  */
 @Singleton
 class LyricsRepository @Inject constructor(
@@ -43,29 +49,29 @@ class LyricsRepository @Inject constructor(
         if (!forceRefresh && cached != null) {
             val doc = runCatching { json.decodeFromString<LyricsDocument>(cached.rawPayloadJson) }.getOrNull()
             if (doc != null && doc.lines.isNotEmpty()) {
-                return LyricsState(document = doc, offsetMs = savedOffset)
+                return LyricsState(document = doc, alternatives = listOf(doc), offsetMs = savedOffset)
             }
         }
 
-        // Race Tier 1 (Unison, BetterLyrics, LrcLib) in parallel with strict 4.5s timeout
-        val tier1Providers = sortedProviders.filter { it.priority <= 3 }
-        val tier1Results = coroutineScope {
-            tier1Providers.map { provider ->
+        // Batch 1 (priority <= 5): Unison, BetterLyrics, YouLyPlus, LrcLib, YouTube Official, Paxsenix
+        val batch1Providers = sortedProviders.filter { it.priority <= 5 }
+        val batch1Results = coroutineScope {
+            batch1Providers.map { provider ->
                 async {
-                    withTimeoutOrNull(4_500L) {
+                    withTimeoutOrNull(4_800L) {
                         runCatching { provider.fetch(track) }.getOrNull()
                     }
                 }
             }.awaitAll().filterNotNull()
         }
 
-        var best = pickBestDocument(tier1Results)
+        val combined = mutableListOf<LyricsDocument>().apply { addAll(batch1Results) }
 
-        // Fallback to Tier 2 (SimpMusic, KuGou) if Tier 1 had nothing or only plain unsynced lyrics
-        if (best == null || !best.isSynced) {
-            val tier2Providers = sortedProviders.filter { it.priority > 3 }
-            val tier2Results = coroutineScope {
-                tier2Providers.map { provider ->
+        // Fallback Batch 2 (SimpMusic, YouTube Captions, KuGou) when Batch 1 lacked synced lyrics
+        if (combined.none { it.isSynced }) {
+            val batch2Providers = sortedProviders.filter { it.priority > 5 }
+            val batch2Results = coroutineScope {
+                batch2Providers.map { provider ->
                     async {
                         withTimeoutOrNull(4_500L) {
                             runCatching { provider.fetch(track) }.getOrNull()
@@ -73,19 +79,51 @@ class LyricsRepository @Inject constructor(
                     }
                 }.awaitAll().filterNotNull()
             }
-            best = pickBestDocument(tier1Results + tier2Results)
+            combined += batch2Results
         }
+
+        val ranked = rankDocuments(combined)
+        val best = ranked.firstOrNull()
 
         if (best == null) {
             return LyricsState(
                 document = null,
+                alternatives = emptyList(),
                 offsetMs = savedOffset,
                 error = "Lyrics unavailable for \"${track.title}\""
             )
         }
 
         cacheDocument(best, savedOffset)
-        return LyricsState(document = best, offsetMs = savedOffset)
+        return LyricsState(document = best, alternatives = ranked, offsetMs = savedOffset)
+    }
+
+    suspend fun fetchAllSources(track: Track): List<LyricsDocument> = coroutineScope {
+        val docs = sortedProviders.map { provider ->
+            async {
+                withTimeoutOrNull(5_000L) {
+                    runCatching { provider.fetch(track) }.getOrNull()
+                }
+            }
+        }.awaitAll().filterNotNull()
+        rankDocuments(docs)
+    }
+
+    suspend fun searchManual(trackId: String, title: String, artist: String): List<LyricsDocument> =
+        coroutineScope {
+            val docs = sortedProviders.map { provider ->
+                async {
+                    withTimeoutOrNull(5_500L) {
+                        runCatching { provider.searchManual(title, artist, trackId) }.getOrDefault(emptyList())
+                    } ?: emptyList()
+                }
+            }.awaitAll().flatten()
+            rankDocuments(docs)
+        }
+
+    suspend fun selectAlternative(doc: LyricsDocument) {
+        val existing = lyricsDao.getByTrackId(doc.trackId)
+        cacheDocument(doc, existing?.offsetMs ?: 0L)
     }
 
     suspend fun updateOffset(trackId: String, offsetMs: Long) {
@@ -105,6 +143,15 @@ class LyricsRepository @Inject constructor(
         return result
     }
 
+    suspend fun romanize(document: LyricsDocument): Result<LyricsDocument> {
+        val result = translator.romanize(document)
+        result.onSuccess { romanizedDoc ->
+            val existing = lyricsDao.getByTrackId(document.trackId)
+            cacheDocument(romanizedDoc, existing?.offsetMs ?: 0L)
+        }
+        return result
+    }
+
     private suspend fun cacheDocument(doc: LyricsDocument, offsetMs: Long) {
         runCatching {
             lyricsDao.upsert(
@@ -120,15 +167,17 @@ class LyricsRepository @Inject constructor(
         }.onFailure { Timber.w(it, "Failed caching lyrics") }
     }
 
-    private fun pickBestDocument(docs: List<LyricsDocument>): LyricsDocument? {
-        if (docs.isEmpty()) return null
-        return docs.maxByOrNull { doc ->
-            val hasWordSync = doc.lines.any { it.words.isNotEmpty() }
-            when {
-                hasWordSync -> 3_000 + doc.lines.size
-                doc.isSynced -> 2_000 + doc.lines.size
-                else -> 1_000 + doc.lines.size
+    private fun rankDocuments(docs: List<LyricsDocument>): List<LyricsDocument> {
+        return docs
+            .filter { it.lines.isNotEmpty() }
+            .distinctBy { "${it.providerName}|${it.isSynced}|${it.lines.size}" }
+            .sortedByDescending { doc ->
+                val hasWordSync = doc.lines.any { it.words.isNotEmpty() }
+                when {
+                    hasWordSync -> 30_000 + doc.lines.size
+                    doc.isSynced -> 20_000 + doc.lines.size
+                    else -> 10_000 + doc.lines.size
+                }
             }
-        }
     }
 }

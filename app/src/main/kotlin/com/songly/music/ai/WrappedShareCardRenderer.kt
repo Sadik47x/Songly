@@ -15,6 +15,7 @@ import android.net.Uri
 import android.text.TextPaint
 import android.text.TextUtils
 import androidx.core.content.FileProvider
+import com.songly.music.core.model.ArtworkUrlUpgrader
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
@@ -50,14 +51,24 @@ object WrappedShareCardRenderer {
         }.getOrNull()
     }
 
-    private fun fetchBitmapSafe(rawUrl: String): Bitmap? = runCatching {
-        val conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 4_000
-            readTimeout = 5_000
-            instanceFollowRedirects = true
+    private fun fetchBitmapSafe(rawUrl: String): Bitmap? {
+        for (candidate in ArtworkUrlUpgrader.candidateUrls(rawUrl)) {
+            val bmp = runCatching {
+                val conn = (URL(candidate).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 4_000
+                    readTimeout = 5_000
+                    instanceFollowRedirects = true
+                }
+                if (conn.responseCode in 200..299) {
+                    conn.inputStream.use { stream -> BitmapFactory.decodeStream(stream) }
+                } else {
+                    null
+                }
+            }.getOrNull()
+            if (bmp != null) return bmp
         }
-        conn.inputStream.use { stream -> BitmapFactory.decodeStream(stream) }
-    }.getOrNull()
+        return null
+    }
 
     private fun drawPosterBitmap(summary: TasteProfileSummary, artwork: Bitmap?): Bitmap {
         val w = 1080

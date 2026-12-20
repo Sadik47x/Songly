@@ -1,6 +1,7 @@
 package com.songly.music.source.innertube
 
 import com.songly.music.core.database.UserPreferencesRepository
+import com.songly.music.core.model.ArtworkUrlUpgrader
 import com.songly.music.core.model.AudioQualityTier
 import com.songly.music.core.model.AudioSourceType
 import com.songly.music.core.model.ChartRegions
@@ -250,7 +251,7 @@ class InnerTubeMusicSource @Inject constructor(
                 ?: return@mapNotNull null
             val album = obj["collectionName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             val art = obj["artworkUrl100"]?.jsonPrimitive?.contentOrNull
-                ?.replace("100x100bb", "600x600bb")
+                ?.let { ArtworkUrlUpgrader.upgrade(it) }
             Track(
                 id = "match_it_$trackId",
                 title = title,

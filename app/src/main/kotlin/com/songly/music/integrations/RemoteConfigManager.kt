@@ -37,6 +37,8 @@ data class SonglyRemoteConfig(
     val configVersion: Int = 1,
     val updateManifestUrl: String = "",
     val feedbackUrl: String = "",
+    val handleApiBaseUrl: String = "",
+    val telemetryUrl: String = "",
     val syncRelayWssUrl: String = "",
     val pipedMirrors: List<String> = emptyList(),
     val bannerMessage: String = "",
@@ -81,6 +83,10 @@ class RemoteConfigManager @Inject constructor(
                 ?: BuildConfig.UPDATE_MANIFEST_URL.trim(),
             feedbackUrl = cached?.feedbackUrl?.takeIf { it.isNotBlank() }
                 ?: BuildConfig.CLOUD_FEEDBACK_URL.trim(),
+            handleApiBaseUrl = cached?.handleApiBaseUrl?.takeIf { it.isNotBlank() }
+                ?: BuildConfig.HANDLE_API_BASE_URL.trim(),
+            telemetryUrl = cached?.telemetryUrl?.takeIf { it.isNotBlank() }
+                ?: BuildConfig.TELEMETRY_ENDPOINT.trim(),
             syncRelayWssUrl = cached?.syncRelayWssUrl?.takeIf { it.isNotBlank() }
                 ?: BuildConfig.SYNC_RELAY_WSS_URL.trim(),
             pipedMirrors = initialMirrors,
@@ -112,6 +118,8 @@ class RemoteConfigManager @Inject constructor(
                     configVersion = parsed.configVersion,
                     updateManifestUrl = parsed.updateManifestUrl.ifBlank { BuildConfig.UPDATE_MANIFEST_URL.trim() },
                     feedbackUrl = parsed.feedbackUrl.ifBlank { BuildConfig.CLOUD_FEEDBACK_URL.trim() },
+                    handleApiBaseUrl = parsed.handleApiBaseUrl.ifBlank { BuildConfig.HANDLE_API_BASE_URL.trim() },
+                    telemetryUrl = parsed.telemetryUrl.ifBlank { BuildConfig.TELEMETRY_ENDPOINT.trim() },
                     syncRelayWssUrl = parsed.syncRelayWssUrl.ifBlank { BuildConfig.SYNC_RELAY_WSS_URL.trim() },
                     pipedMirrors = parsed.pipedMirrors,
                     bannerMessage = parsed.bannerMessage.trim(),

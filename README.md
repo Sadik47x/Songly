@@ -11,7 +11,7 @@
 
 <p>
   <a href="https://github.com/Sadik47x/Songly/releases/latest">
-    <img src="https://img.shields.io/badge/Download-APK%20v1.0.4-10B981?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v1.0.4" />
+    <img src="https://img.shields.io/badge/Download-APK%20v1.0.5-10B981?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v1.0.5" />
   </a>
   <a href="https://applix-store.pages.dev/apps/songly">
     <img src="https://img.shields.io/badge/Get%20on-Applix%20Store-18181B?style=for-the-badge" alt="Applix Store" />
@@ -44,7 +44,7 @@
 
 ## Install APK
 
-1. Download **`Songly-v1.0.4.apk`** from [**Applix Store**](https://applix-store.pages.dev/apps/songly) or [**GitHub Releases**](https://github.com/Sadik47x/Songly/releases/latest).
+1. Download **`Songly-v1.0.5.apk`** from [**Applix Store**](https://applix-store.pages.dev/apps/songly) or [**GitHub Releases**](https://github.com/Sadik47x/Songly/releases/latest).
 2. Open the APK on your Android device (**Android 8.0 Oreo** or newer) and tap **Install**.
 3. If Google Play Protect asks to scan an app installed outside the Play Store, allow the quick scan or choose **Install anyway** — Songly is open source and built directly from this repository.
 
@@ -70,15 +70,13 @@
 - **Custom AI Mixes & Flow:** Optional bring-your-own OpenAI-compatible key for prompt-driven mixes (plus an offline local taste engine fallback) and **Flow**, a vertical full-screen track discovery feed.
 
 ### Liquid Glass UI, Beat Glow & Lyrics Story Cards
-- **Adaptive Artwork Player:** Dynamic color extraction from album art with sub-bass Beat-Reactive Glow, frosted glass blur (`RenderEffect`) with an optional Pure Black AMOLED theme, and smooth swipe-down collapse from the full player.
-- **Karaoke Synced Lyrics & Story Cards:** Multi-provider fetching (`TTML`, word-level `ELRC`, `LRC`, plain text), offline lyric caching, optional translation/romanization, and long-press 1–4 line exportable Story Card PNG sharing.
+- **4K Artwork & Adaptive Glow Player:** Ultra-HD CDN artwork upgrader (`1200x1200` Apple/YTM + `maxresdefault` YouTube fallback interceptor), layered Home hero banners, dynamic Palette accent extraction, sub-bass Beat-Reactive Player Glow (auto hardware-offload handoff), frosted glass blur (`RenderEffect`), Pure Black AMOLED theme, and smooth swipe-down collapse.
+- **Lyrics Engine v2 & Story Cards:** Multi-provider parallel fetching across Unison, BetterLyrics, YouLyPlus, LrcLib (two-pass), YouTube Music Official Lyrics, Paxsenix, SimpMusic, YouTube Captions & KuGou, with one-tap **Source Switcher**, **Manual Song Search**, `Aa` Romanization/Translation, `Normal/Large` typography toggle, animated instrumental `• • •` interlude dots, and auto-fit 1080x1920 PNG Story Cards.
 
 ### Party Sync, Friends & Ecosystem
-- **Low-Ping Edge & Wi-Fi Direct Rooms:** Host or join synchronized listening rooms over encrypted Cloudflare Edge WebSockets + Wi-Fi Direct LAN shortcut (with EMQX & HTTPS fallback), min-RTT NTP clock compensation, Bluetooth/earbud offset slider, and beat-locked playback.
-- **In-Room Controls, Popups & Friends:** Add or invite friends directly inside an active room (already-joined friends show **In Room**), approve or decline guests cleanly, let participants control music cleanly without state snap-back, and see sleek floating room activity pills.
-- **Verified `@username` Friends:** Claim a handle backed by an `ECDSA` keypair, add friends, and send real-time party invites directly from the now-playing sheet.
-- **Listening Stats:** Accurate track/artist play counts and total minutes with exportable PNG recap share cards.
-- **Integrations, Feedback & Auto:** **Last.fm** scrobbling, **ListenBrainz**, **Discord Rich Presence** (via optional user token in Settings), **Android Auto** playback controls, and direct in-app feedback connected to [Applix](https://applix-store.pages.dev).
+- **Low-Ping Edge & Wi-Fi Direct Rooms:** Host or join synchronized listening rooms over encrypted Cloudflare Edge WebSockets + Wi-Fi Direct LAN shortcut (with EMQX & HTTPS fallback), min-RTT NTP clock compensation, Bluetooth/earbud offset slider, beat-locked playback, readable member avatars, and collapsible room invites.
+- **Permanent `@username` Registry & Zero-Knowledge PIN:** Cloudflare D1 permanent handles with 24h anti-abuse cooldown, silent auto-migration, 30-day persistent D1 friend inbox, and encrypted AES-GCM **Recovery PIN** restore across devices.
+- **Privacy-Safe Diagnostics & Ecosystem:** **Last.fm** scrobbling, **ListenBrainz**, **Discord Rich Presence** (via optional user token in Settings), **Android Auto** playback controls, opt-in anonymous daily usage batching, and direct in-app feedback connected to [Applix](https://applix-store.pages.dev).
 
 ---
 
@@ -124,8 +122,8 @@ Songly/
 **Requirements:** JDK 17+, Android SDK Platform 36 (`minSdk 26`, `targetSdk 36`).
 
 ```powershell
-# Run unit tests (20 suites / 59 tests)
-.\gradlew.bat :core:model:test testDebugUnitTest
+# Run unit tests
+.\gradlew.bat :core:model:test :lyrics:testDebugUnitTest :app:testDebugUnitTest
 
 # Build debug APK
 .\gradlew.bat :app:assembleDebug
