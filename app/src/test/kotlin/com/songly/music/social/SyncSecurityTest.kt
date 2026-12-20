@@ -121,4 +121,39 @@ class SyncSecurityTest {
         assertEquals(listOf("guest_a", "guest_b"), decoded?.admittedIds)
         assertEquals("yt_12", decoded?.queue?.getOrNull(decoded.currentIndex)?.id)
     }
+
+    @Test
+    fun `sealed envelope preserves memberInfos, actionId ack, and drift offset calculation`() {
+        val env = SyncEnvelope(
+            type = "SYNC_STATE",
+            senderId = "host_1",
+            senderHandle = "sadik_07",
+            memberInfos = listOf(
+                RoomMemberInfo(senderId = "host_1", displayName = "Sadik", handle = "sadik_07", isHost = true),
+                RoomMemberInfo(senderId = "g_2", displayName = "Amina", handle = "amina_x", isHost = false)
+            ),
+            actionId = "g_2_14",
+            ackActionId = "g_2_14",
+            executeAtServerMs = 1_700_000_001_000L
+        )
+        val sealed = SyncJson.encodeSealed(env, "928374")
+        val decoded = SyncJson.decodeSealedOrNull(sealed, "928374")
+        assertNotNull(decoded)
+        assertEquals("sadik_07", decoded?.senderHandle)
+        assertEquals("g_2_14", decoded?.ackActionId)
+        assertEquals(2, decoded?.memberInfos?.size)
+        assertEquals("amina_x", decoded?.memberInfos?.last()?.handle)
+
+        val decision = SyncDriftCalculator.evaluate(
+            remotePositionMs = 10_000L,
+            remoteIsPlaying = true,
+            remoteServerTimestampMs = 1_700_000_000_000L,
+            estimatedServerOffsetMs = 0L,
+            localNowMs = 1_700_000_000_100L,
+            localPositionMs = 10_100L,
+            audioOutputOffsetMs = 120L
+        )
+        assertEquals(10_220L, decision.targetPositionMs)
+        assertEquals(120L, decision.driftMs)
+    }
 }

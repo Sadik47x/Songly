@@ -3,7 +3,10 @@ package com.songly.music.ui.components
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,10 +25,13 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -36,7 +42,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,6 +62,7 @@ import com.songly.music.core.ui.glass.songlyGlass
 import com.songly.music.lyrics.LyricsState
 import com.songly.music.lyrics.LyricsSyncEngine
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SyncedLyricsPanel(
     lyricsState: LyricsState,
@@ -64,6 +73,7 @@ fun SyncedLyricsPanel(
     onTranslate: () -> Unit,
     onAdjustOffset: (Long) -> Unit,
     onResetOffset: () -> Unit,
+    onShareLyricsLines: (List<String>) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val doc = lyricsState.document
@@ -71,9 +81,11 @@ fun SyncedLyricsPanel(
         LyricsSyncEngine.computeFrame(doc, positionMs, lyricsState.offsetMs)
     }
     val listState = rememberLazyListState()
+    var selectingForCard by remember(doc?.trackId) { mutableStateOf(false) }
+    var selectedIndices by remember(doc?.trackId) { mutableStateOf<Set<Int>>(emptySet()) }
 
     LaunchedEffect(frame.activeLineIndex, doc?.trackId) {
-        if (doc != null && doc.isSynced && frame.activeLineIndex >= 0 && !listState.isScrollInProgress) {
+        if (!selectingForCard && doc != null && doc.isSynced && frame.activeLineIndex >= 0 && !listState.isScrollInProgress) {
             listState.animateScrollToItem(
                 index = (frame.activeLineIndex - 1).coerceAtLeast(0)
             )
@@ -129,6 +141,27 @@ fun SyncedLyricsPanel(
                 }
 
                 if (doc != null && doc.lines.isNotEmpty()) {
+                    IconButton(
+                        onClick = {
+                            if (selectingForCard) {
+                                selectingForCard = false
+                                selectedIndices = emptySet()
+                            } else {
+                                val start = frame.activeLineIndex.coerceAtLeast(0)
+                                val picked = (start until minOf(doc.lines.size, start + 4))
+                                    .map { doc.lines[it].text }
+                                    .filter { it.isNotBlank() }
+                                    .ifEmpty { doc.lines.take(4).map { it.text }.filter { it.isNotBlank() } }
+                                if (picked.isNotEmpty()) onShareLyricsLines(picked)
+                            }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = if (selectingForCard) Icons.Rounded.Close else Icons.Rounded.Share,
+                            contentDescription = if (selectingForCard) "Cancel selection" else "Share Lyric Card",
+                            tint = Color.White
+                        )
+                    }
                     IconButton(onClick = onTranslate, enabled = !lyricsState.isTranslating) {
                         if (lyricsState.isTranslating) {
                             CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp), color = Color.White)
@@ -184,27 +217,74 @@ fun SyncedLyricsPanel(
                     }
                 }
                 else -> {
-                    LazyColumn(
-                        state = listState,
-                        contentPadding = PaddingValues(vertical = 24.dp, horizontal = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        itemsIndexed(doc.lines, key = { idx, line -> "${idx}_${line.startMs}" }) { idx, line ->
-                            val isActive = doc.isSynced && idx == frame.activeLineIndex
-                            val isPast = doc.isSynced && frame.activeLineIndex > idx
-                            KaraokeLyricRow(
-                                line = line,
-                                isSynced = doc.isSynced,
-                                isActive = isActive,
-                                isPast = isPast,
-                                effectivePosMs = frame.effectivePositionMs,
-                                onClick = {
-                                    if (doc.isSynced) {
-                                        onSeekTo((line.startMs - lyricsState.offsetMs).coerceAtLeast(0L))
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        LazyColumn(
+                            state = listState,
+                            contentPadding = PaddingValues(vertical = 24.dp, horizontal = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                            modifier = Modifier.weight(1f).fillMaxWidth()
+                        ) {
+                            itemsIndexed(doc.lines, key = { idx, line -> "${idx}_${line.startMs}" }) { idx, line ->
+                                val isActive = !selectingForCard && doc.isSynced && idx == frame.activeLineIndex
+                                val isPast = !selectingForCard && doc.isSynced && frame.activeLineIndex > idx
+                                val isPicked = selectingForCard && idx in selectedIndices
+                                KaraokeLyricRow(
+                                    line = line,
+                                    isSynced = doc.isSynced,
+                                    isActive = isActive,
+                                    isPast = isPast,
+                                    isSelectedForShare = isPicked,
+                                    effectivePosMs = frame.effectivePositionMs,
+                                    onClick = {
+                                        if (selectingForCard) {
+                                            selectedIndices = if (idx in selectedIndices) {
+                                                selectedIndices - idx
+                                            } else if (selectedIndices.size < 4 && line.text.isNotBlank()) {
+                                                selectedIndices + idx
+                                            } else {
+                                                selectedIndices
+                                            }
+                                            if (selectedIndices.isEmpty()) selectingForCard = false
+                                        } else if (doc.isSynced) {
+                                            onSeekTo((line.startMs - lyricsState.offsetMs).coerceAtLeast(0L))
+                                        }
+                                    },
+                                    onLongClick = {
+                                        if (line.text.isNotBlank()) {
+                                            selectingForCard = true
+                                            selectedIndices = setOf(idx)
+                                        }
                                     }
+                                )
+                            }
+                        }
+                        if (selectingForCard) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                TextButton(
+                                    onClick = {
+                                        selectingForCard = false
+                                        selectedIndices = emptySet()
+                                    }
+                                ) { Text("Cancel") }
+                                Button(
+                                    onClick = {
+                                        val picked = selectedIndices.sorted()
+                                            .mapNotNull { doc.lines.getOrNull(it)?.text?.takeIf { t -> t.isNotBlank() } }
+                                        selectingForCard = false
+                                        selectedIndices = emptySet()
+                                        if (picked.isNotEmpty()) onShareLyricsLines(picked)
+                                    },
+                                    enabled = selectedIndices.isNotEmpty()
+                                ) {
+                                    Text("Create Card (${selectedIndices.size}/4)")
                                 }
-                            )
+                            }
                         }
                     }
                 }
@@ -213,17 +293,21 @@ fun SyncedLyricsPanel(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun KaraokeLyricRow(
     line: LyricLine,
     isSynced: Boolean,
     isActive: Boolean,
     isPast: Boolean,
+    isSelectedForShare: Boolean,
     effectivePosMs: Long,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
 ) {
     val alpha by animateFloatAsState(
         targetValue = when {
+            isSelectedForShare -> 1.0f
             !isSynced -> 0.9f
             isActive -> 1.0f
             isPast -> 0.42f
@@ -233,7 +317,11 @@ private fun KaraokeLyricRow(
         label = "lyric_alpha"
     )
     val baseColor by animateColorAsState(
-        targetValue = if (isActive) Color.White else Color.White.copy(alpha = alpha),
+        targetValue = when {
+            isSelectedForShare -> MaterialTheme.colorScheme.primary
+            isActive -> Color.White
+            else -> Color.White.copy(alpha = alpha)
+        },
         animationSpec = tween(220),
         label = "lyric_color"
     )
@@ -242,7 +330,17 @@ private fun KaraokeLyricRow(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .clickable(enabled = isSynced, onClick = onClick)
+            .then(
+                if (isSelectedForShare) {
+                    Modifier.background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f))
+                } else {
+                    Modifier
+                }
+            )
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
             .padding(horizontal = 8.dp, vertical = 4.dp)
     ) {
         if (isActive && line.words.isNotEmpty()) {

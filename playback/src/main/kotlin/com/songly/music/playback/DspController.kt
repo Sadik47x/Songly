@@ -43,6 +43,9 @@ class DspController @Inject constructor(
     private val _audioLevelRms = MutableStateFlow(0f)
     val audioLevelRms: StateFlow<Float> = _audioLevelRms.asStateFlow()
 
+    private val _bassLevelRms = MutableStateFlow(0f)
+    val bassLevelRms: StateFlow<Float> = _bassLevelRms.asStateFlow()
+
     private val _crossmixTelemetry = MutableStateFlow(CrossmixTelemetry())
     val crossmixTelemetry: StateFlow<CrossmixTelemetry> = _crossmixTelemetry.asStateFlow()
 
@@ -51,6 +54,9 @@ class DspController @Inject constructor(
 
     @Volatile
     var isMeteringObserved: Boolean = false
+
+    @Volatile
+    var isPlayerGlowObserved: Boolean = false
 
     private var persistJob: Job? = null
 
@@ -112,6 +118,22 @@ class DspController @Inject constructor(
         updateState(_state.value.copy(skipSilence = enabled))
     }
 
+    fun setSlowedReverbEnabled(enabled: Boolean) {
+        updateState(_state.value.copy(slowedReverbEnabled = enabled))
+    }
+
+    fun setEightDEnabled(enabled: Boolean) {
+        updateState(_state.value.copy(eightDEnabled = enabled))
+    }
+
+    fun setKaraokeModeEnabled(enabled: Boolean) {
+        updateState(_state.value.copy(karaokeModeEnabled = enabled))
+    }
+
+    fun setBeatGlowEnabled(enabled: Boolean) {
+        updateState(_state.value.copy(beatGlowEnabled = enabled))
+    }
+
     fun resetAll() {
         updateState(DspSettingsSnapshot())
     }
@@ -121,6 +143,13 @@ class DspController @Inject constructor(
         val prev = _audioLevelRms.value
         val smoothed = if (clamped >= prev) clamped else prev * 0.82f + clamped * 0.18f
         _audioLevelRms.value = smoothed
+    }
+
+    internal fun publishBassLevel(rms: Float) {
+        val clamped = rms.coerceIn(0f, 1f)
+        val prev = _bassLevelRms.value
+        val smoothed = if (clamped >= prev) prev * 0.35f + clamped * 0.65f else prev * 0.80f + clamped * 0.20f
+        _bassLevelRms.value = smoothed
     }
 
     internal fun publishCrossmixTelemetry(telemetry: CrossmixTelemetry) {

@@ -124,7 +124,11 @@ data class DspSettingsSnapshot(
     val bassBoostStrength: Float = 0f,
     val spatialWidth: Float = 1.0f,
     val loudnessNormalize: Boolean = false,
-    val skipSilence: Boolean = false
+    val skipSilence: Boolean = false,
+    val slowedReverbEnabled: Boolean = false,
+    val eightDEnabled: Boolean = false,
+    val karaokeModeEnabled: Boolean = false,
+    val beatGlowEnabled: Boolean = true
 ) {
     companion object {
         val EQ_FREQUENCIES_HZ: List<Int> = listOf(32, 64, 125, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000)

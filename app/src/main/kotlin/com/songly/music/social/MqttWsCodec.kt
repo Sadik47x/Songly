@@ -13,6 +13,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -150,8 +151,8 @@ object MqttWsCodec {
 }
 
 /**
- * Hybrid PIN relay combining MQTT/WSS (`broker.emqx.io:8084`) with an HTTPS `ntfy.sh`
- * fallback and frame deduplication across heterogeneous mobile networks.
+ * Low-latency PIN relay prioritizing Cloudflare Durable Objects WebSockets (`15-45ms`),
+ * with zero-split-brain automatic EMQX MQTT/WSS + `ntfy.sh` HTTPS bridge fallback.
  */
 class OnlinePinRelaySession(
     private val okHttpClient: OkHttpClient,
@@ -159,13 +160,25 @@ class OnlinePinRelaySession(
     private val scope: CoroutineScope,
     private val onReady: () -> Unit,
     private val onEnvelopeJson: (String) -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val cloudflareWssBaseUrl: String = "",
+    private val clientId: String = UUID.randomUUID().toString().take(12),
+    private val isHostRole: Boolean = false,
+    private val onEdgePong: ((clientSentMs: Long, serverNowMs: Long) -> Unit)? = null
 ) {
     private val closed = AtomicBoolean(false)
     private val readyFired = AtomicBoolean(false)
     private val ntfySlept = AtomicBoolean(false)
+    private val backupStarted = AtomicBoolean(false)
+    private var cfSocket: WebSocket? = null
     private var mqttSocket: WebSocket? = null
     private var ntfySocket: WebSocket? = null
+    @Volatile
+    private var cfReady: Boolean = false
+    @Volatile
+    private var cfDead: Boolean = false
+    @Volatile
+    private var cfPeerObserved: Boolean = false
     @Volatile
     private var mqttReady: Boolean = false
     @Volatile
@@ -177,14 +190,168 @@ class OnlinePinRelaySession(
     @Volatile
     private var mqttPeerObserved: Boolean = false
     private var keepAliveJob: Job? = null
+    private var cfKeepAliveJob: Job? = null
     private var socketSleepCheckJob: Job? = null
+    private var backupArmJob: Job? = null
+    private val roomSlug = topic.substringAfterLast('/')
     private val ntfyTopic = topic.replace("/", "_")
     private val dedupeLock = Any()
     private val seenPayloads = LinkedHashSet<String>()
 
+    fun currentTransportLabel(): String = when {
+        cfReady -> "Cloudflare Edge"
+        mqttReady -> "EMQX Relay"
+        ntfyReady -> "HTTPS Bridge"
+        else -> "Connecting…"
+    }
+
     fun connect() {
+        val cfUrl = buildCloudflareWsUrl()
+        if (cfUrl != null) {
+            connectCloudflareEdge(cfUrl)
+            // Keep secondary bridges dormant for 2.4s so same-version Cloudflare peers settle
+            // on a single low-ping WebSocket; engage fallback automatically if needed.
+            backupArmJob = scope.launch {
+                delay(2_400L)
+                if (!closed.get() && (!cfReady || !cfPeerObserved)) {
+                    ensureBackupConnected()
+                }
+            }
+        } else {
+            cfDead = true
+            ensureBackupConnected()
+        }
+    }
+
+    private fun buildCloudflareWsUrl(): String? {
+        val clean = cloudflareWssBaseUrl.trim().trimEnd('/')
+        if (clean.isBlank()) return null
+        val wsBase = when {
+            clean.startsWith("wss://") || clean.startsWith("ws://") -> clean
+            clean.startsWith("https://") -> "wss://" + clean.removePrefix("https://")
+            else -> return null
+        }
+        val role = if (isHostRole) "host" else "guest"
+        return "$wsBase/room/$roomSlug?cid=$clientId&role=$role"
+    }
+
+    private fun ensureBackupConnected() {
+        if (closed.get() || !backupStarted.compareAndSet(false, true)) return
         connectMqtt()
         connectNtfyBackup()
+    }
+
+    private fun connectCloudflareEdge(wsUrl: String) {
+        if (closed.get()) return
+        cfReady = false
+        cfDead = false
+        val req = Request.Builder().url(wsUrl).build()
+        cfSocket = okHttpClient.newWebSocket(
+            req,
+            object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (closed.get()) {
+                        webSocket.close(1000, null)
+                        return
+                    }
+                    cfReady = true
+                    startCloudflareKeepAlive(webSocket)
+                    sendPingPacket()
+                    markReadyIfFirst()
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (closed.get()) return
+                    if (text.startsWith("{\"t\":")) {
+                        val obj = runCatching { JSON.parseToJsonElement(text) as? JsonObject }.getOrNull()
+                        val t = obj?.get("t")?.jsonPrimitive?.contentOrNull
+                        when (t) {
+                            "READY" -> {
+                                cfReady = true
+                                markReadyIfFirst()
+                                val peers = obj["peers"]?.jsonPrimitive?.longOrNull ?: 0L
+                                if (peers >= 2L) {
+                                    cfPeerObserved = true
+                                    scheduleBackupSleepIfCloudflareHealthy()
+                                }
+                                return
+                            }
+                            "PONG" -> {
+                                val c = obj["c"]?.jsonPrimitive?.longOrNull ?: return
+                                val s = obj["s"]?.jsonPrimitive?.longOrNull ?: return
+                                onEdgePong?.invoke(c, s)
+                                return
+                            }
+                            "PEER_JOINED" -> {
+                                cfPeerObserved = true
+                                scheduleBackupSleepIfCloudflareHealthy()
+                                return
+                            }
+                            "PEER_LEFT" -> return
+                        }
+                    }
+                    cfPeerObserved = true
+                    scheduleBackupSleepIfCloudflareHealthy()
+                    deliverIfNew(text)
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (closed.get()) return
+                    Timber.w(t, "Cloudflare DO WS unavailable, falling back to EMQX/ntfy bridge")
+                    cfKeepAliveJob?.cancel()
+                    cfReady = false
+                    cfDead = true
+                    ensureBackupConnected()
+                    maybeNotifyFailure(t.message ?: "Relay unreachable")
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    cfKeepAliveJob?.cancel()
+                    cfReady = false
+                    cfDead = true
+                    if (!closed.get()) {
+                        ensureBackupConnected()
+                        maybeNotifyFailure(reason.ifBlank { "Party connection closed" })
+                    }
+                }
+            }
+        )
+    }
+
+    private fun startCloudflareKeepAlive(ws: WebSocket) {
+        cfKeepAliveJob?.cancel()
+        cfKeepAliveJob = scope.launch {
+            while (isActive && !closed.get() && cfSocket === ws && cfReady) {
+                delay(18_000L)
+                sendPingPacket()
+            }
+        }
+    }
+
+    fun sendPingPacket(clientSentMs: Long = System.currentTimeMillis()): Boolean {
+        if (closed.get() || !cfReady) return false
+        return cfSocket?.send("""{"t":"PING","c":$clientSentMs}""") == true
+    }
+
+    private fun scheduleBackupSleepIfCloudflareHealthy() {
+        if (!cfReady || !cfPeerObserved || mqttPeerObserved) return
+        scope.launch {
+            delay(1_800L)
+            if (!closed.get() && cfReady && cfPeerObserved && !mqttPeerObserved) {
+                ntfySlept.set(true)
+                runCatching { ntfySocket?.close(1000, "Cloudflare active") }
+                ntfySocket = null
+                ntfyReady = false
+                if (mqttReady) {
+                    keepAliveJob?.cancel()
+                    runCatching { mqttSocket?.send(MqttWsCodec.encodeDisconnect().toByteString()) }
+                    runCatching { mqttSocket?.close(1000, "Cloudflare active") }
+                    mqttSocket = null
+                    mqttReady = false
+                }
+                Timber.d("Party Sync settled cleanly on Cloudflare Edge WS")
+            }
+        }
     }
 
     private fun markReadyIfFirst() {
@@ -228,7 +395,7 @@ class OnlinePinRelaySession(
     }
 
     private fun maybeNotifyFailure(reason: String) {
-        if (!closed.get() && mqttDead && ntfyDead) {
+        if (!closed.get() && cfDead && mqttDead && ntfyDead) {
             onError(reason)
         }
     }
@@ -351,13 +518,16 @@ class OnlinePinRelaySession(
 
     fun send(payloadJson: String, mirrorReliable: Boolean = false) {
         if (closed.get() || !readyFired.get()) return
-        if (mqttReady) {
+        if (cfReady) {
+            cfSocket?.send(payloadJson)
+        }
+        if (mqttReady && (!cfReady || !cfPeerObserved || mqttPeerObserved)) {
             val frame = MqttWsCodec.encodePublish(topic, payloadJson).toByteString()
             mqttSocket?.send(frame)
         }
-        // Mirror critical admission/control frames to HTTPS ntfy bridge (staying under ntfy 4KB limit)
-        // or send via ntfy whenever MQTT isn't connected so carrier-firewalled phones still connect.
-        if ((!mqttReady || mirrorReliable) && payloadJson.length <= MAX_NTFY_TEXT_BYTES) {
+        // Mirror critical admission/control frames to HTTPS ntfy bridge when backup peers are present
+        val needNtfy = (!cfReady && !mqttReady) || (mirrorReliable && !cfPeerObserved)
+        if (needNtfy && payloadJson.length <= MAX_NTFY_TEXT_BYTES) {
             scope.launch(Dispatchers.IO) {
                 val req = Request.Builder()
                     .url("https://ntfy.sh/$ntfyTopic")
@@ -370,6 +540,10 @@ class OnlinePinRelaySession(
 
     fun close() {
         if (closed.compareAndSet(false, true)) {
+            backupArmJob?.cancel()
+            backupArmJob = null
+            cfKeepAliveJob?.cancel()
+            cfKeepAliveJob = null
             keepAliveJob?.cancel()
             keepAliveJob = null
             socketSleepCheckJob?.cancel()
@@ -377,10 +551,13 @@ class OnlinePinRelaySession(
             if (mqttReady) {
                 runCatching { mqttSocket?.send(MqttWsCodec.encodeDisconnect().toByteString()) }
             }
+            runCatching { cfSocket?.close(1000, "Party ended") }
             runCatching { mqttSocket?.close(1000, "Party ended") }
             runCatching { ntfySocket?.close(1000, "Party ended") }
+            cfSocket = null
             mqttSocket = null
             ntfySocket = null
+            cfReady = false
             mqttReady = false
             ntfyReady = false
         }

@@ -11,7 +11,7 @@
 
 <p>
   <a href="https://github.com/Sadik47x/Songly/releases/latest">
-    <img src="https://img.shields.io/badge/Download-APK%20v1.0.3-10B981?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v1.0.3" />
+    <img src="https://img.shields.io/badge/Download-APK%20v1.0.4-10B981?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v1.0.4" />
   </a>
   <a href="https://applix-store.pages.dev/apps/songly">
     <img src="https://img.shields.io/badge/Get%20on-Applix%20Store-18181B?style=for-the-badge" alt="Applix Store" />
@@ -44,7 +44,7 @@
 
 ## Install APK
 
-1. Download **`Songly-v1.0.3.apk`** from [**Applix Store**](https://applix-store.pages.dev/apps/songly) or [**GitHub Releases**](https://github.com/Sadik47x/Songly/releases/latest).
+1. Download **`Songly-v1.0.4.apk`** from [**Applix Store**](https://applix-store.pages.dev/apps/songly) or [**GitHub Releases**](https://github.com/Sadik47x/Songly/releases/latest).
 2. Open the APK on your Android device (**Android 8.0 Oreo** or newer) and tap **Install**.
 3. If Google Play Protect asks to scan an app installed outside the Play Store, allow the quick scan or choose **Install anyway** — Songly is open source and built directly from this repository.
 
@@ -58,24 +58,24 @@
 - **Home, Live Charts & Country Switcher:** Real-time **Top 50** & **Trending 20** streaming charts with a one-tap country switcher (India, Global, US, UK, Bangladesh, Pakistan, and more), plus seasonal and mood shelves.
 - **History-Powered Featured For You:** Recommends similar tracks dynamically from your listening history and favorite artists alongside continuous radio queue extension.
 - **Multi-Source Engine:** Prioritizes YouTube Music audio with high-bitrate streaming fallbacks, Navidrome/Subsonic support, and your device's local library (`MediaStore` FLAC, WAV, ALAC, MP3).
-- **Lyric & Typo-Tolerant Search:** Find tracks by song name, artist, rough spelling/missing vowels, or even typed lyric phrases.
+- **Lyric, Typo & Voice Search:** Find tracks by song name, artist, rough spelling/missing vowels, typed lyric phrases, or privacy-safe voice search (`RecognizerIntent`).
 - **Spotify Playlist Importer:** Paste any public Spotify playlist or album link (handles 100+ track playlists automatically, no Spotify login needed), rename playlists anytime, and download tracks for offline playback.
 - **Full Queue Control:** Drag-to-reorder tracks, play next, clear/shuffle, and optional mini-player toggle.
 
 ### Audio Lab, Smart DJ & Sleep Timer
 - **Dual-Deck Crossmix (`Deck A` / `Deck B`):** Beat-aware transitions with 6 selectable styles — **Smooth Blend**, **Pro Club Mix**, **Echo-Out Drop**, **Bass Swap**, **Filter Sweep**, and **Chill Drop**.
 - **Auto-Cut Mix:** Automatic highlight segment transitions with BPM beat tracking and soft-knee headroom limiting.
-- **10-Band Studio Equalizer:** ISO bands (`32 Hz` to `16 kHz`) with presets (**Flat**, **Deep Bass**, **Audiophile**, **Vocal Focus**, **Club / EDM**, **Warm Acoustic**, **Late Night**, **Custom**), preamp, sub-bass shelf, mid-side stereo spatializer, RMS loudness auto-leveling, and silence skipping.
+- **10-Band Studio Equalizer & Vibe DSP:** ISO bands (`32 Hz` to `16 kHz`) with presets (**Flat**, **Deep Bass**, **Audiophile**, **Vocal Focus**, **Club / EDM**, **Warm Acoustic**, **Late Night**, **Custom**), preamp, sub-bass shelf, mid-side stereo spatializer, live **Slowed + Reverb**, **8D Spatial Orbit**, **Karaoke Vocal Cut**, RMS loudness auto-leveling, and silence skipping.
 - **Sleep Timer:** Preset countdown timers (`10m` – `60m`) or **End of Current Track** with a smooth volume fade-out before pausing.
 - **Custom AI Mixes & Flow:** Optional bring-your-own OpenAI-compatible key for prompt-driven mixes (plus an offline local taste engine fallback) and **Flow**, a vertical full-screen track discovery feed.
 
-### Liquid Glass UI & Synced Lyrics
-- **Adaptive Artwork Player:** Dynamic color extraction from album art, frosted glass blur (`RenderEffect`) with an optional Pure Black AMOLED theme, and smooth swipe-down collapse from the full player.
-- **Karaoke Synced Lyrics:** Multi-provider fetching (`TTML`, word-level `ELRC`, `LRC`, plain text), offline lyric caching, and optional translation / romanization.
+### Liquid Glass UI, Beat Glow & Lyrics Story Cards
+- **Adaptive Artwork Player:** Dynamic color extraction from album art with sub-bass Beat-Reactive Glow, frosted glass blur (`RenderEffect`) with an optional Pure Black AMOLED theme, and smooth swipe-down collapse from the full player.
+- **Karaoke Synced Lyrics & Story Cards:** Multi-provider fetching (`TTML`, word-level `ELRC`, `LRC`, plain text), offline lyric caching, optional translation/romanization, and long-press 1–4 line exportable Story Card PNG sharing.
 
 ### Party Sync, Friends & Ecosystem
-- **Global PIN Rooms:** Host or join synchronized listening rooms across Wi-Fi and mobile data using `AES-256-GCM` encrypted TLS WebSockets + HTTPS fallback relay, min-RTT NTP clock compensation, and automatic speed drift locking.
-- **Host Controls & Notifications:** Approve or decline incoming guests (**Allow** / **Decline** notification actions), toggle guest playback control permissions, and cleanly end rooms for all participants when the host leaves.
+- **Low-Ping Edge & Wi-Fi Direct Rooms:** Host or join synchronized listening rooms over encrypted Cloudflare Edge WebSockets + Wi-Fi Direct LAN shortcut (with EMQX & HTTPS fallback), min-RTT NTP clock compensation, Bluetooth/earbud offset slider, and beat-locked playback.
+- **In-Room Controls, Popups & Friends:** Add or invite friends directly inside an active room (already-joined friends show **In Room**), approve or decline guests cleanly, let participants control music cleanly without state snap-back, and see sleek floating room activity pills.
 - **Verified `@username` Friends:** Claim a handle backed by an `ECDSA` keypair, add friends, and send real-time party invites directly from the now-playing sheet.
 - **Listening Stats:** Accurate track/artist play counts and total minutes with exportable PNG recap share cards.
 - **Integrations, Feedback & Auto:** **Last.fm** scrobbling, **ListenBrainz**, **Discord Rich Presence** (via optional user token in Settings), **Android Auto** playback controls, and direct in-app feedback connected to [Applix](https://applix-store.pages.dev).
@@ -124,7 +124,7 @@ Songly/
 **Requirements:** JDK 17+, Android SDK Platform 36 (`minSdk 26`, `targetSdk 36`).
 
 ```powershell
-# Run unit tests (20 suites / 57 tests)
+# Run unit tests (20 suites / 59 tests)
 .\gradlew.bat :core:model:test testDebugUnitTest
 
 # Build debug APK

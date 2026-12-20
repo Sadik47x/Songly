@@ -15,6 +15,7 @@ import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,6 +28,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.CacheControl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import timber.log.Timber
@@ -126,15 +128,55 @@ object UpdateManifestParser {
 @Singleton
 class AppUpdater @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val okHttpClient: OkHttpClient
+    private val okHttpClient: OkHttpClient,
+    private val remoteConfigManager: RemoteConfigManager
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _state = MutableStateFlow(AppUpdateUiState())
     val state: StateFlow<AppUpdateUiState> = _state.asStateFlow()
 
+    @Volatile
+    private var lastCheckedAtMs: Long = 0L
+
+    @Volatile
+    private var lastCheckSucceeded: Boolean = false
+
+    fun checkOnAppLaunch() {
+        remoteConfigManager.refreshIfStale(force = false)
+        val now = System.currentTimeMillis()
+        // Never throttle if no successful check has completed in this session yet
+        if (lastCheckSucceeded && (now - lastCheckedAtMs) < 5 * 60_000L && _state.value.updateInfo == null) {
+            return
+        }
+        checkForUpdates(manual = false)
+    }
+
     fun checkForUpdates(manual: Boolean = false) {
-        val manifestUrl = BuildConfig.UPDATE_MANIFEST_URL.trim()
+        remoteConfigManager.config.value.forceUpdateOverride?.let { over ->
+            if (over.latestVersionCode > BuildConfig.VERSION_CODE &&
+                (over.apkUrl.isNotBlank() || over.releaseUrl.isNotBlank())
+            ) {
+                val forcedInfo = AppUpdateInfo(
+                    latestVersionCode = over.latestVersionCode,
+                    latestVersionName = over.latestVersionName.ifBlank { "${over.latestVersionCode}" },
+                    minVersionCode = over.minVersionCode.takeIf { it > 0 } ?: over.latestVersionCode,
+                    apkUrl = over.apkUrl,
+                    releaseUrl = over.releaseUrl.ifBlank { over.apkUrl },
+                    releaseNotes = over.notes,
+                    isMandatory = over.force || over.minVersionCode > BuildConfig.VERSION_CODE
+                )
+                _state.update {
+                    it.copy(
+                        updateInfo = forcedInfo,
+                        dismissedSoft = if (forcedInfo.isMandatory) false else it.dismissedSoft
+                    )
+                }
+            }
+        }
+
+        val manifestUrl = remoteConfigManager.config.value.updateManifestUrl.trim()
+            .ifBlank { BuildConfig.UPDATE_MANIFEST_URL.trim() }
         if (manifestUrl.isBlank()) {
             if (manual) {
                 _state.update {
@@ -146,24 +188,20 @@ class AppUpdater @Inject constructor(
         if (_state.value.isChecking || _state.value.isDownloading) return
 
         scope.launch {
-            _state.update { it.copy(isChecking = true, statusMessage = if (manual) "Checking for updates…" else it.statusMessage) }
-            val result = runCatching {
-                val req = Request.Builder()
-                    .url(manifestUrl)
-                    .header("Accept", "application/json")
-                    .header("User-Agent", "Songly-Android/${BuildConfig.VERSION_NAME}")
-                    .build()
-                okHttpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) error("Update server returned HTTP ${resp.code}")
-                    resp.body?.string().orEmpty()
-                }
+            _state.update {
+                it.copy(
+                    isChecking = true,
+                    statusMessage = if (manual) "Checking for updates…" else it.statusMessage
+                )
             }
+            val result = fetchUpdateFeedWithRetry(manifestUrl, allowRetry = !manual)
             result.fold(
-                onSuccess = { body ->
-                    val parsed = UpdateManifestParser.parse(body, BuildConfig.VERSION_CODE)
+                onSuccess = { parsed ->
+                    lastCheckedAtMs = System.currentTimeMillis()
+                    lastCheckSucceeded = true
                     _state.update {
                         it.copy(
-                            updateInfo = parsed,
+                            updateInfo = parsed ?: it.updateInfo?.takeIf { u -> u.isMandatory },
                             isChecking = false,
                             dismissedSoft = if (parsed?.isMandatory == true) false else it.dismissedSoft,
                             statusMessage = when {
@@ -185,6 +223,42 @@ class AppUpdater @Inject constructor(
                 }
             )
         }
+    }
+
+    private suspend fun fetchUpdateFeedWithRetry(
+        manifestUrl: String,
+        allowRetry: Boolean
+    ): Result<AppUpdateInfo?> {
+        val attempt1 = runCatching { queryFeedAndParse(manifestUrl) }
+        if (attempt1.isSuccess) return attempt1
+        if (allowRetry) {
+            delay(2_200L)
+            val attempt2 = runCatching { queryFeedAndParse(manifestUrl) }
+            if (attempt2.isSuccess) return attempt2
+        }
+        // Fallback directly to GitHub Releases API if raw CDN or primary manifest failed
+        val ghFallback = runCatching {
+            queryFeedAndParse("https://api.github.com/repos/Sadik47x/Songly/releases/latest")
+        }
+        return if (ghFallback.isSuccess) ghFallback else attempt1
+    }
+
+    private fun queryFeedAndParse(url: String): AppUpdateInfo? {
+        val bustBucket = System.currentTimeMillis() / 30_000L
+        val sep = if (url.contains('?')) '&' else '?'
+        val finalUrl = if (url.contains("raw.githubusercontent.com")) "$url${sep}t=$bustBucket" else url
+        val req = Request.Builder()
+            .url(finalUrl)
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .header("Accept", "application/json")
+            .header("Cache-Control", "no-cache")
+            .header("User-Agent", "Songly-Android/${BuildConfig.VERSION_NAME}")
+            .build()
+        val body = okHttpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("Update server returned HTTP ${resp.code}")
+            resp.body?.string().orEmpty()
+        }
+        return UpdateManifestParser.parse(body, BuildConfig.VERSION_CODE)
     }
 
     fun dismissSoftUpdate() {

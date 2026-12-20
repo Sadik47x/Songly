@@ -12,6 +12,7 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.util.UnstableApi
@@ -204,8 +205,16 @@ class SonglyMediaService : MediaLibraryService() {
             }
         }
         mainScope.launch {
-            dspController.state.collect {
+            dspController.state.collect { dsp ->
                 syncAudioOffloadPolicy()
+                val baseParams = if (dsp.slowedReverbEnabled) {
+                    PlaybackParameters(0.85f, 0.86f)
+                } else {
+                    PlaybackParameters(1.0f, 1.0f)
+                }
+                if (activeDeck.player.playbackParameters != baseParams) {
+                    activeDeck.player.playbackParameters = baseParams
+                }
             }
         }
         mainScope.launch {
@@ -252,8 +261,12 @@ class SonglyMediaService : MediaLibraryService() {
             kotlin.math.abs(dsp.spatialWidth - 1.0f) >= 0.02f ||
             dsp.loudnessNormalize ||
             dsp.skipSilence ||
+            dsp.slowedReverbEnabled ||
+            dsp.eightDEnabled ||
+            dsp.karaokeModeEnabled ||
             autoMix ||
-            dspController.isMeteringObserved
+            dspController.isMeteringObserved ||
+            (dsp.beatGlowEnabled && dspController.isPlayerGlowObserved)
         val offloadMode = if (dspNeeded) {
             TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED
         } else {
@@ -327,6 +340,11 @@ class SonglyMediaService : MediaLibraryService() {
 
         newPrimary.player.setAudioAttributes(musicAudioAttributes, true)
         newPrimary.player.setHandleAudioBecomingNoisy(true)
+        newPrimary.player.playbackParameters = if (dspController.state.value.slowedReverbEnabled) {
+            PlaybackParameters(0.85f, 0.86f)
+        } else {
+            PlaybackParameters(1.0f, 1.0f)
+        }
         newPrimary.player.addListener(playbackStatsListener)
 
         activeTrack = newPrimary.player.currentMediaItem?.let(MediaItemMapper::toTrack)

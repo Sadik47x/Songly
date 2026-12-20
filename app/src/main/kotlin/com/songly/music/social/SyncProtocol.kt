@@ -12,15 +12,25 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 @Serializable
+data class RoomMemberInfo(
+    val senderId: String = "",
+    val displayName: String = "",
+    val handle: String = "",
+    val isHost: Boolean = false
+)
+
+@Serializable
 data class SyncEnvelope(
     val type: String,
     val senderId: String = "",
+    val senderHandle: String = "",
     val targetSenderId: String = "",
     val name: String = "",
     val pin: String = "",
     val roomCode: String = "",
     val hostName: String = "",
     val members: List<String> = emptyList(),
+    val memberInfos: List<RoomMemberInfo> = emptyList(),
     val queue: List<Track> = emptyList(),
     val activeTrack: Track? = null,
     val currentIndex: Int = 0,
@@ -29,6 +39,9 @@ data class SyncEnvelope(
     val allowParticipantControl: Boolean = false,
     val serverNowMs: Long = 0L,
     val clientSentMs: Long = 0L,
+    val executeAtServerMs: Long = 0L,
+    val actionId: String = "",
+    val ackActionId: String = "",
     val admittedIds: List<String> = emptyList(),
     val inviteToken: String = "",
     val emoji: String = "",
@@ -196,7 +209,7 @@ class SyncClockTracker(private val maxSamples: Int = 6) {
  */
 object SyncDriftCalculator {
 
-    const val DRIFT_TOLERANCE_MS = 750L
+    const val DRIFT_TOLERANCE_MS = 550L
     const val MICRO_SYNC_DEADBAND_MS = 95L
     const val ELASTIC_ENGAGE_THRESHOLD_MS = 105L
     const val ELASTIC_RELEASE_THRESHOLD_MS = 45L
@@ -208,7 +221,8 @@ object SyncDriftCalculator {
         estimatedServerOffsetMs: Long,
         localNowMs: Long,
         localPositionMs: Long,
-        currentPlaybackSpeed: Float = 1.0f
+        currentPlaybackSpeed: Float = 1.0f,
+        audioOutputOffsetMs: Long = 0L
     ): DriftDecision {
         val elapsedSinceServerMs = if (remoteIsPlaying && remoteServerTimestampMs > 0L) {
             val serverNowEstimate = localNowMs + estimatedServerOffsetMs
@@ -216,7 +230,7 @@ object SyncDriftCalculator {
         } else {
             0L
         }
-        val expectedPos = (remotePositionMs + elapsedSinceServerMs).coerceAtLeast(0L)
+        val expectedPos = (remotePositionMs + elapsedSinceServerMs + audioOutputOffsetMs).coerceAtLeast(0L)
         val signedDrift = expectedPos - localPositionMs
         val absDrift = abs(signedDrift)
         val shouldSeek = absDrift > DRIFT_TOLERANCE_MS

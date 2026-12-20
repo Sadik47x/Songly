@@ -14,6 +14,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -59,22 +61,30 @@ import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -107,10 +117,11 @@ import com.songly.music.social.IncomingPartyInvite
 import com.songly.music.social.SocialHandleHelper
 import com.songly.music.social.SocialSyncUiState
 import com.songly.music.social.SyncRole
+import kotlin.math.roundToInt
 
 private val QUICK_REACTIONS = listOf("🔥", "❤️", "🎧", "✨", "⚡")
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun SocialSyncScreen(
     syncState: SocialSyncUiState,
@@ -140,7 +151,8 @@ fun SocialSyncScreen(
     onJoinOnlineParty: (String, String) -> Unit,
     onSendReaction: (String) -> Unit,
     onSendChat: (String) -> Unit,
-    onLeaveOrStop: () -> Unit
+    onLeaveOrStop: () -> Unit,
+    onSetPartyAudioOffsetMs: (Int) -> Unit = {}
 ) {
     val context = LocalContext.current
     val profile = syncState.profile
@@ -152,6 +164,9 @@ fun SocialSyncScreen(
     }
     var editingProfile by remember { mutableStateOf(false) }
     var addFriendHandle by remember { mutableStateOf("") }
+    var friendSearchQuery by remember { mutableStateOf("") }
+    var showFriendsSheet by remember { mutableStateOf(false) }
+    var showAudioOffsetControls by remember { mutableStateOf(false) }
     var pinInput by remember { mutableStateOf("") }
     var chatDraft by remember { mutableStateOf("") }
 
@@ -464,10 +479,12 @@ fun SocialSyncScreen(
                             color = if (syncState.isConnected) Color(0xFF10B981).copy(alpha = 0.2f) else Color.White.copy(alpha = 0.12f),
                             shape = RoundedCornerShape(10.dp)
                         ) {
+                            val transport = syncState.transportMode.ifBlank { "Cloud Relay" }
                             val badge = when {
-                                syncState.role == SyncRole.HOST && syncState.isConnected -> "Online Live"
-                                syncState.isConnected && syncState.networkRttMs > 0L -> "Ping ${syncState.networkRttMs}ms · Synced"
-                                syncState.isConnected -> "Synced"
+                                syncState.isConnected && syncState.networkRttMs > 0L ->
+                                    "${syncState.members.size.coerceAtLeast(1)} Listening · $transport · ${syncState.networkRttMs}ms"
+                                syncState.isConnected ->
+                                    "${syncState.members.size.coerceAtLeast(1)} Listening · $transport"
                                 else -> "Connecting"
                             }
                             Text(
@@ -741,19 +758,114 @@ fun SocialSyncScreen(
                         }
                     }
 
-                    if (syncState.role == SyncRole.HOST && acceptedFriends.isNotEmpty()) {
-                        Text(
-                            text = "Quick Invite Friends",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                    // In-Room Friend Management & Invites (works without leaving room)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilledTonalButton(
+                            onClick = { showFriendsSheet = true },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.PersonAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (acceptedFriends.isEmpty()) "Add / Invite Friends"
+                                else "Add / Invite Friends (${acceptedFriends.size})"
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { showAudioOffsetControls = !showAudioOffsetControls }
+                        ) {
+                            Icon(Icons.Rounded.Tune, contentDescription = "Audio Sync Offset", modifier = Modifier.size(16.dp))
+                        }
+                    }
+
+                    if (showAudioOffsetControls) {
+                        val offset = syncState.partyAudioOffsetMs
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color.White.copy(alpha = 0.05f), RoundedCornerShape(14.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Earbud / BT Sync Offset",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                                Text(
+                                    text = if (offset > 0) "+${offset}ms" else "${offset}ms",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            Slider(
+                                value = offset.toFloat(),
+                                onValueChange = { raw ->
+                                    val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(-250, 250)
+                                    onSetPartyAudioOffsetMs(snapped)
+                                },
+                                valueRange = -250f..250f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Color.White,
+                                    activeTrackColor = MaterialTheme.colorScheme.primary
+                                )
+                            )
+                        }
+                    }
+
+                    if (acceptedFriends.isNotEmpty()) {
+                        val quickSlice = remember(acceptedFriends) { acceptedFriends.take(4) }
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            acceptedFriends.forEach { friend ->
-                                FilledTonalButton(onClick = { onInviteFriend(friend.handle) }) {
-                                    Text("Invite @${friend.handle}")
+                            quickSlice.forEach { friend ->
+                                val normHandle = friend.handle.lowercase()
+                                val inRoom = normHandle in syncState.inRoomHandles
+                                val invited = normHandle in syncState.invitedFriendHandles
+                                when {
+                                    inRoom -> Surface(
+                                        color = Color(0xFF10B981).copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(18.dp),
+                                        border = BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.35f))
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                tint = Color(0xFF10B981),
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text(
+                                                text = "@${friend.handle} · In Room",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = Color(0xFF10B981)
+                                            )
+                                        }
+                                    }
+                                    invited -> FilledTonalButton(
+                                        onClick = { onInviteFriend(friend.handle) },
+                                        colors = ButtonDefaults.filledTonalButtonColors(
+                                            containerColor = Color.White.copy(alpha = 0.10f)
+                                        )
+                                    ) {
+                                        Text("@${friend.handle} · Invited ✓")
+                                    }
+                                    else -> FilledTonalButton(onClick = { onInviteFriend(friend.handle) }) {
+                                        Text("Invite @${friend.handle}")
+                                    }
                                 }
                             }
                         }
@@ -1310,7 +1422,27 @@ fun SocialSyncScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     } else {
-                        syncState.friends.forEach { friend ->
+                        if (syncState.friends.size > 4) {
+                            OutlinedTextField(
+                                value = friendSearchQuery,
+                                onValueChange = { friendSearchQuery = it },
+                                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                                placeholder = { Text("Search ${syncState.friends.size} friends…") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        val filteredInlineFriends = remember(syncState.friends, friendSearchQuery) {
+                            val q = friendSearchQuery.trim().lowercase()
+                            val base = if (q.isBlank()) syncState.friends else syncState.friends.filter {
+                                it.handle.contains(q, ignoreCase = true) ||
+                                    it.displayName.contains(q, ignoreCase = true)
+                            }
+                            base.take(5)
+                        }
+                        filteredInlineFriends.forEach { friend ->
+                            val inRoom = friend.handle.lowercase() in syncState.inRoomHandles
+                            val invited = friend.handle.lowercase() in syncState.invitedFriendHandles
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1339,8 +1471,198 @@ fun SocialSyncScreen(
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     if (friend.status == FriendStatus.ACCEPTED) {
-                                        FilledTonalButton(onClick = { onInviteFriend(friend.handle) }) {
-                                            Text("Invite")
+                                        when {
+                                            inRoom -> Surface(
+                                                color = Color(0xFF10B981).copy(alpha = 0.16f),
+                                                shape = RoundedCornerShape(12.dp)
+                                            ) {
+                                                Text(
+                                                    text = "In Room",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = Color(0xFF10B981),
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                                )
+                                            }
+                                            invited -> TextButton(onClick = { onInviteFriend(friend.handle) }) {
+                                                Text("Invited ✓")
+                                            }
+                                            else -> FilledTonalButton(onClick = { onInviteFriend(friend.handle) }) {
+                                                Text("Invite")
+                                            }
+                                        }
+                                    }
+                                    IconButton(onClick = { onRemoveFriend(friend.handle) }) {
+                                        Icon(
+                                            Icons.Rounded.DeleteOutline,
+                                            contentDescription = "Remove friend",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (syncState.friends.size > 5) {
+                            OutlinedButton(
+                                onClick = { showFriendsSheet = true },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("View All Friends (${syncState.friends.size})")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showFriendsSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showFriendsSheet = false },
+            sheetState = sheetState,
+            containerColor = Color(0xFF121218)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 18.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (syncState.role != SyncRole.NONE) "Invite & Add Friends" else "All Friends (${syncState.friends.size})",
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                    )
+                    if (syncState.pairingPin.isNotBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(
+                                text = "PIN ${syncState.pairingPin}",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Inline Add Friend while keeping party live
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = addFriendHandle,
+                        onValueChange = { addFriendHandle = SocialHandleHelper.filterTyping(it) },
+                        prefix = { Text("@") },
+                        placeholder = { Text("add friend_username") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = {
+                            onSendFriendRequest(addFriendHandle)
+                            addFriendHandle = ""
+                        },
+                        enabled = profile.handle.isNotBlank() && SocialHandleHelper.isValidHandle(addFriendHandle)
+                    ) {
+                        Text("Add")
+                    }
+                }
+
+                if (syncState.friends.size > 4) {
+                    OutlinedTextField(
+                        value = friendSearchQuery,
+                        onValueChange = { friendSearchQuery = it },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                        placeholder = { Text("Search friends…") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                val filteredSheetFriends = remember(syncState.friends, friendSearchQuery) {
+                    val q = friendSearchQuery.trim().lowercase()
+                    if (q.isBlank()) syncState.friends else syncState.friends.filter {
+                        it.handle.contains(q, ignoreCase = true) ||
+                            it.displayName.contains(q, ignoreCase = true)
+                    }
+                }
+
+                if (filteredSheetFriends.isEmpty()) {
+                    Text(
+                        text = if (syncState.friends.isEmpty()) {
+                            "No friends added yet. Enter their @username above to send a friend request."
+                        } else {
+                            "No friends matching \"$friendSearchQuery\""
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(filteredSheetFriends, key = { it.handle }) { friend ->
+                            val inRoom = friend.handle.lowercase() in syncState.inRoomHandles
+                            val invited = friend.handle.lowercase() in syncState.invitedFriendHandles
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color.White.copy(alpha = 0.06f), RoundedCornerShape(16.dp))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = friend.displayName.ifBlank { "@${friend.handle}" },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (friend.status == FriendStatus.PENDING_OUTGOING) {
+                                            "@${friend.handle} · Request sent"
+                                        } else {
+                                            "@${friend.handle}"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (friend.status == FriendStatus.ACCEPTED) {
+                                        when {
+                                            inRoom -> Surface(
+                                                color = Color(0xFF10B981).copy(alpha = 0.16f),
+                                                shape = RoundedCornerShape(12.dp)
+                                            ) {
+                                                Text(
+                                                    text = "In Room",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = Color(0xFF10B981),
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                                )
+                                            }
+                                            invited -> TextButton(onClick = { onInviteFriend(friend.handle) }) {
+                                                Text("Invited ✓")
+                                            }
+                                            else -> FilledTonalButton(onClick = { onInviteFriend(friend.handle) }) {
+                                                Text("Invite")
+                                            }
                                         }
                                     }
                                     IconButton(onClick = { onRemoveFriend(friend.handle) }) {
@@ -1355,6 +1677,7 @@ fun SocialSyncScreen(
                         }
                     }
                 }
+                Spacer(Modifier.height(10.dp))
             }
         }
     }

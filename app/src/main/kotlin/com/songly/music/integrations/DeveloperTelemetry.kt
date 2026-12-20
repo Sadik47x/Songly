@@ -32,7 +32,8 @@ import timber.log.Timber
 class DeveloperTelemetry @Inject constructor(
     @ApplicationContext private val context: Context,
     private val prefs: UserPreferencesRepository,
-    private val okHttpClient: OkHttpClient
+    private val okHttpClient: OkHttpClient,
+    private val remoteConfigManager: RemoteConfigManager
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val localPrefs = context.getSharedPreferences("songly_telemetry", Context.MODE_PRIVATE)
@@ -128,7 +129,8 @@ class DeveloperTelemetry @Inject constructor(
         if (cleaned.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("Please enter a short note first."))
         }
-        val endpoint = BuildConfig.CLOUD_FEEDBACK_URL.trim()
+        val endpoint = remoteConfigManager.config.value.feedbackUrl.trim()
+            .ifBlank { BuildConfig.CLOUD_FEEDBACK_URL.trim() }
         if (!endpoint.startsWith("https://")) {
             return@withContext Result.failure(IllegalStateException("Feedback endpoint unavailable."))
         }

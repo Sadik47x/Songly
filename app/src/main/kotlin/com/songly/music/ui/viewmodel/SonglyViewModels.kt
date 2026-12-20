@@ -37,7 +37,9 @@ import com.songly.music.playback.DspController
 import com.songly.music.integrations.AppUpdateUiState
 import com.songly.music.integrations.AppUpdater
 import com.songly.music.integrations.DeveloperTelemetry
+import com.songly.music.integrations.RemoteConfigManager
 import com.songly.music.integrations.ScrobbleAndPresenceManager
+import com.songly.music.integrations.SonglyRemoteConfig
 import com.songly.music.integrations.SpotifyImportProgress
 import com.songly.music.integrations.SpotifyPlaylistImporter
 import com.songly.music.playback.PlaybackCoordinator
@@ -80,12 +82,15 @@ class PlaybackViewModel @Inject constructor(
     private val coordinator: PlaybackCoordinator,
     private val downloadCoordinator: DownloadCoordinator,
     private val lyricsRepository: LyricsRepository,
+    private val dspController: DspController,
     private val prefs: UserPreferencesRepository,
     private val trackDao: TrackDao,
     private val playlistDao: PlaylistDao
 ) : ViewModel() {
 
     val uiState: StateFlow<PlaybackUiState> = coordinator.uiState
+    val dspState: StateFlow<DspSettingsSnapshot> = dspController.state
+    val bassLevelRms: StateFlow<Float> = dspController.bassLevelRms
     val autoCutMixConfig: StateFlow<AutoCutMixConfig> = coordinator.autoCutMixConfig
     val crossmixTelemetry: StateFlow<CrossmixTelemetry> = coordinator.crossmixTelemetry
     val downloads: StateFlow<Map<String, DownloadEntry>> = downloadCoordinator.downloadsByTrackId
@@ -186,6 +191,13 @@ class PlaybackViewModel @Inject constructor(
     fun setSleepTimerMinutes(minutes: Int) = coordinator.setSleepTimerMinutes(minutes)
     fun setSleepAfterCurrentTrack(enabled: Boolean) = coordinator.setSleepAfterCurrentTrack(enabled)
     fun cancelSleepTimer() = coordinator.cancelSleepTimer()
+    fun setPlayerGlowObserved(observed: Boolean) {
+        dspController.isPlayerGlowObserved = observed
+    }
+    fun setSlowedReverbEnabled(enabled: Boolean) = dspController.setSlowedReverbEnabled(enabled)
+    fun setEightDEnabled(enabled: Boolean) = dspController.setEightDEnabled(enabled)
+    fun setKaraokeModeEnabled(enabled: Boolean) = dspController.setKaraokeModeEnabled(enabled)
+    fun setBeatGlowEnabled(enabled: Boolean) = dspController.setBeatGlowEnabled(enabled)
 
     fun downloadTrack(track: Track) = downloadCoordinator.enqueueDownload(track, isAutoDownload = false)
     fun removeDownload(trackId: String) = downloadCoordinator.removeDownload(trackId)
@@ -1333,15 +1345,17 @@ class SettingsViewModel @Inject constructor(
     private val downloadCoordinator: DownloadCoordinator,
     private val scrobbleManager: ScrobbleAndPresenceManager,
     private val appUpdater: AppUpdater,
+    private val remoteConfigManager: RemoteConfigManager,
     private val developerTelemetry: DeveloperTelemetry,
     private val json: Json
 ) : ViewModel() {
 
     val updateState: StateFlow<AppUpdateUiState> = appUpdater.state
+    val remoteConfig: StateFlow<SonglyRemoteConfig> = remoteConfigManager.config
 
     init {
         developerTelemetry.recordLaunchPing()
-        appUpdater.checkForUpdates(manual = false)
+        appUpdater.checkOnAppLaunch()
     }
 
     val settings: StateFlow<SonglySettings> = prefs.settings
@@ -1558,6 +1572,10 @@ class SettingsViewModel @Inject constructor(
         appUpdater.checkForUpdates(manual = manual)
     }
 
+    fun checkUpdatesOnLaunch() {
+        appUpdater.checkOnAppLaunch()
+    }
+
     fun installAvailableUpdate() {
         appUpdater.downloadAndInstallUpdate()
     }
@@ -1647,6 +1665,10 @@ class AudioLabViewModel @Inject constructor(
     fun setSpatialWidth(width: Float) = dspController.setSpatialWidth(width)
     fun setLoudnessNormalize(enabled: Boolean) = dspController.setLoudnessNormalize(enabled)
     fun setSkipSilence(enabled: Boolean) = dspController.setSkipSilence(enabled)
+    fun setSlowedReverbEnabled(enabled: Boolean) = dspController.setSlowedReverbEnabled(enabled)
+    fun setEightDEnabled(enabled: Boolean) = dspController.setEightDEnabled(enabled)
+    fun setKaraokeModeEnabled(enabled: Boolean) = dspController.setKaraokeModeEnabled(enabled)
+    fun setBeatGlowEnabled(enabled: Boolean) = dspController.setBeatGlowEnabled(enabled)
     fun resetDsp() = dspController.resetAll()
 
     fun setCrossmixMode(mode: CrossmixMode) {
@@ -1751,6 +1773,8 @@ class SocialSyncViewModel @Inject constructor(
     fun dismissInvite(inviteId: String, hostHandle: String) = coordinator.dismissInvite(inviteId, hostHandle)
     fun refreshInboxNow() = coordinator.refreshInboxNow()
     fun clearStatus() = coordinator.clearStatusMessage()
+    fun dismissTopBanner() = coordinator.dismissTopBanner()
+    fun setPartyAudioOffsetMs(offsetMs: Int) = coordinator.setPartyAudioOffsetMs(offsetMs)
     fun startOnlineParty(pin: String, hostName: String) = coordinator.startOnlineParty(pin, hostName)
     fun joinOnlineParty(pin: String, guestName: String) = coordinator.joinOnlineParty(pin, guestName)
     fun sendReaction(emoji: String) = coordinator.sendReaction(emoji)

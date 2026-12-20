@@ -80,6 +80,10 @@ fun AudioLabScreen(
     onSpatialWidthChange: (Float) -> Unit,
     onLoudnessChange: (Boolean) -> Unit,
     onSkipSilenceChange: (Boolean) -> Unit,
+    onSlowedReverbChange: (Boolean) -> Unit,
+    onEightDChange: (Boolean) -> Unit,
+    onKaraokeModeChange: (Boolean) -> Unit,
+    onBeatGlowChange: (Boolean) -> Unit,
     onCrossmixModeChange: (CrossmixMode) -> Unit,
     onCrossfadeSecondsChange: (Float) -> Unit,
     onResetDsp: () -> Unit
@@ -348,6 +352,51 @@ fun AudioLabScreen(
                     subtitle = "Tightens long silent intros and tails (>350ms below -47 dBFS)",
                     checked = dspState.skipSilence,
                     onCheckedChange = onSkipSilenceChange
+                )
+            }
+        }
+
+        // Real-Time Vibe & Studio Effects
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .songlyGlass(enabled = settings.liquidGlassEnabled, shape = RoundedCornerShape(24.dp))
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Vibe & Studio Effects",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+
+                LabToggleRow(
+                    title = "Slowed + Reverb",
+                    subtitle = "Warm 0.85x tempo & pitch drop with silky hall decay",
+                    checked = dspState.slowedReverbEnabled,
+                    onCheckedChange = onSlowedReverbChange
+                )
+
+                LabToggleRow(
+                    title = "8D Spatial Orbit",
+                    subtitle = "Gentle binaural rotation around your headphones + ambient air",
+                    checked = dspState.eightDEnabled,
+                    onCheckedChange = onEightDChange
+                )
+
+                LabToggleRow(
+                    title = "Karaoke Vocal Cut",
+                    subtitle = "Ducks center lead vocals for sing-along while preserving bass",
+                    checked = dspState.karaokeModeEnabled,
+                    onCheckedChange = onKaraokeModeChange
+                )
+
+                LabToggleRow(
+                    title = "Beat-Reactive Player Glow",
+                    subtitle = "Sub-bass reactive accent pulse behind album art while player is open",
+                    checked = dspState.beatGlowEnabled,
+                    onCheckedChange = onBeatGlowChange
                 )
             }
         }

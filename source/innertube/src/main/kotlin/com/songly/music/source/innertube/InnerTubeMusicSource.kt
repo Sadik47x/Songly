@@ -658,10 +658,14 @@ class InnerTubeMusicSource @Inject constructor(
         videoId: String,
         tier: AudioQualityTier
     ): StreamInfo? {
-        val mirrors = listOf(
+        val defaultMirrors = listOf(
             "https://pipedapi.kavin.rocks",
             "https://api.piped.private.coffee"
         )
+        val mirrors = (com.songly.music.core.network.SonglyRuntimeConfigHolder.pipedMirrors + defaultMirrors)
+            .map { it.trim().trimEnd('/') }
+            .filter { it.startsWith("https://") }
+            .distinct()
         for (base in mirrors) {
             val root = client.getJson("$base/streams/$videoId").getOrNull() as? JsonObject
                 ?: continue

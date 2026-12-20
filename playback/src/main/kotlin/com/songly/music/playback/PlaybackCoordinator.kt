@@ -7,6 +7,7 @@ import android.os.Looper
 import android.os.SystemClock
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -34,7 +35,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.isActive
@@ -69,12 +72,15 @@ class PlaybackCoordinator @Inject constructor(
     private var positionTickerJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var radioFetchJob: Job? = null
+    private var preResolveJob: Job? = null
+    private var scheduledBeatPlayJob: Job? = null
     private var pendingPlaybackAction: (() -> Unit)? = null
     private var isUiVisible: Boolean = true
     private var isHighPrecisionTicker: Boolean = false
     private var queueGeneration: Long = 0L
     private var lastRadioAttemptSeedKey: String? = null
     private var lastRadioAttemptAtMs: Long = 0L
+    private var lastPreResolvedTrackId: String? = null
     private var lastRecoveryKey: String? = null
     private var lastRecoveryAtMs: Long = 0L
 
@@ -110,6 +116,11 @@ class PlaybackCoordinator @Inject constructor(
         }
     }
 
+    private fun basePlaybackParameters(): PlaybackParameters {
+        val slowed = dspController.state.value.slowedReverbEnabled
+        return if (slowed) PlaybackParameters(0.85f, 0.86f) else PlaybackParameters(1.0f, 1.0f)
+    }
+
     @Volatile
     var onTaskRemovedListener: (() -> Unit)? = null
 
@@ -124,6 +135,19 @@ class PlaybackCoordinator @Inject constructor(
         connectController()
         observeAudioBadges()
         observeCrossmixTelemetry()
+        scope.launch {
+            dspController.state
+                .map { it.slowedReverbEnabled }
+                .distinctUntilChanged()
+                .collect {
+                    val params = basePlaybackParameters()
+                    controller?.takeIf { it.isConnected }?.let { mc ->
+                        if (mc.playbackParameters != params) {
+                            mc.playbackParameters = params
+                        }
+                    }
+                }
+        }
     }
 
     fun stopAllPlaybackOnTaskRemoved(fromService: Boolean = false) {
@@ -136,6 +160,10 @@ class PlaybackCoordinator @Inject constructor(
         sleepTimerJob = null
         radioFetchJob?.cancel()
         radioFetchJob = null
+        preResolveJob?.cancel()
+        preResolveJob = null
+        scheduledBeatPlayJob?.cancel()
+        scheduledBeatPlayJob = null
         pendingPlaybackAction = null
 
         val mc = controller
@@ -244,8 +272,7 @@ class PlaybackCoordinator @Inject constructor(
     fun playQueue(tracks: List<Track>, startIndex: Int = 0) {
         if (isGuestControlLocked) return
         dspController.setAutoCutMixConfig(AutoCutMixConfig(enabled = false))
-        startQueueInternal(tracks, startIndex, markRadioActive = false)
-        recordUserMutation(queueChanged = true)
+        startQueueInternal(tracks, startIndex, markRadioActive = false, notifyUserMutation = true)
     }
 
     /**
@@ -274,9 +301,9 @@ class PlaybackCoordinator @Inject constructor(
             tracks = tracks,
             startIndex = startIndex,
             markRadioActive = false,
-            startPositionMs = firstEntryMs
+            startPositionMs = firstEntryMs,
+            notifyUserMutation = true
         )
-        recordUserMutation(queueChanged = true)
     }
 
     /**
@@ -287,9 +314,13 @@ class PlaybackCoordinator @Inject constructor(
         if (isGuestControlLocked) return
         dspController.setAutoCutMixConfig(AutoCutMixConfig(enabled = false))
         val cleanSeed = RadioTrackFilter.cleanTrackMetadata(seed)
-        startQueueInternal(listOf(cleanSeed), startIndex = 0, markRadioActive = true)
+        startQueueInternal(
+            tracks = listOf(cleanSeed),
+            startIndex = 0,
+            markRadioActive = true,
+            notifyUserMutation = true
+        )
         maybeExtendInfiniteRadio(listOf(cleanSeed), 0)
-        recordUserMutation(queueChanged = true)
     }
 
     fun playSingle(track: Track) = playQueue(listOf(track), 0)
@@ -298,9 +329,12 @@ class PlaybackCoordinator @Inject constructor(
         tracks: List<Track>,
         startIndex: Int,
         markRadioActive: Boolean,
-        startPositionMs: Long = 0L
+        startPositionMs: Long = 0L,
+        notifyUserMutation: Boolean = false
     ) {
         if (tracks.isEmpty()) return
+        scheduledBeatPlayJob?.cancel()
+        scheduledBeatPlayJob = null
         queueGeneration += 1L
         radioFetchJob?.cancel()
         radioFetchJob = null
@@ -309,17 +343,45 @@ class PlaybackCoordinator @Inject constructor(
 
         queueManager.setQueue(tracks, startIndex)
         val qState = queueManager.state.value
-        _uiState.update { it.copy(isRadioActive = markRadioActive, isRadioExtending = false) }
-        scope.launch {
-            withContext(Dispatchers.IO) {
-                runCatching { trackDao.upsertAll(tracks.map { it.toEntity() }) }
-            }
+        val activeTrack = qState.tracks.getOrNull(qState.currentIndex)
+        _uiState.update {
+            it.copy(
+                currentTrack = activeTrack,
+                queue = qState.tracks,
+                currentIndex = qState.currentIndex,
+                positionMs = startPositionMs,
+                durationMs = activeTrack?.durationMs ?: 0L,
+                isPlaying = true,
+                isBuffering = true,
+                isRadioActive = markRadioActive,
+                isRadioExtending = false
+            )
+        }
+        scope.launch(Dispatchers.IO) {
+            runCatching { trackDao.upsertAll(tracks.map { it.toEntity() }) }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
             applyQueueToController(
                 tracks = qState.tracks,
                 startIndex = qState.currentIndex,
                 playImmediately = true,
                 startPositionMs = startPositionMs
             )
+            if (notifyUserMutation) {
+                recordUserMutation(queueChanged = true)
+            }
+        } else {
+            scope.launch {
+                applyQueueToController(
+                    tracks = qState.tracks,
+                    startIndex = qState.currentIndex,
+                    playImmediately = true,
+                    startPositionMs = startPositionMs
+                )
+                if (notifyUserMutation) {
+                    recordUserMutation(queueChanged = true)
+                }
+            }
         }
     }
 
@@ -343,6 +405,8 @@ class PlaybackCoordinator @Inject constructor(
 
     fun togglePlayPause() {
         if (isGuestControlLocked) return
+        scheduledBeatPlayJob?.cancel()
+        scheduledBeatPlayJob = null
         val mc = controller
         if (mc == null || !mc.isConnected) {
             ensureConnected()
@@ -363,8 +427,10 @@ class PlaybackCoordinator @Inject constructor(
 
     fun pause() {
         pendingRemoteAnchor = null
+        scheduledBeatPlayJob?.cancel()
+        scheduledBeatPlayJob = null
         controller?.let { mc ->
-            mc.setPlaybackSpeed(1.0f)
+            mc.playbackParameters = basePlaybackParameters()
             mc.volume = 1f
             mc.pause()
         }
@@ -497,8 +563,16 @@ class PlaybackCoordinator @Inject constructor(
         shouldPlay: Boolean,
         speedHint: Float = 1.0f,
         allowHardSeek: Boolean = true,
-        expectedTrackId: String? = null
+        expectedTrackId: String? = null,
+        executeAtLocalElapsedMs: Long = 0L
     ) {
+        scheduledBeatPlayJob?.cancel()
+        scheduledBeatPlayJob = null
+        val waitBeatMs = if (shouldPlay && executeAtLocalElapsedMs > SystemClock.elapsedRealtime() + 20L) {
+            (executeAtLocalElapsedMs - SystemClock.elapsedRealtime()).coerceIn(1L, 900L)
+        } else {
+            0L
+        }
         val currentQueue = queueManager.state.value.tracks
         val incomingQueue = queue?.takeIf { it.isNotEmpty() }
         val resolvedStartIdx = if (incomingQueue != null && expectedTrackId != null) {
@@ -511,7 +585,7 @@ class PlaybackCoordinator @Inject constructor(
             queueGeneration += 1L
             val targetGen = queueGeneration
             val targetPos = positionMs.coerceAtLeast(0L)
-            pendingRemoteAnchor = if (shouldPlay) {
+            pendingRemoteAnchor = if (shouldPlay && waitBeatMs == 0L) {
                 RemoteSyncAnchor(
                     generation = targetGen,
                     targetIndex = resolvedStartIdx.coerceIn(0, incomingQueue.lastIndex),
@@ -531,10 +605,19 @@ class PlaybackCoordinator @Inject constructor(
                 applyQueueToController(
                     tracks = qState.tracks,
                     startIndex = qState.currentIndex,
-                    playImmediately = shouldPlay,
+                    playImmediately = shouldPlay && waitBeatMs == 0L,
                     startPositionMs = targetPos,
                     preserveRemoteAnchor = true
                 )
+                if (waitBeatMs > 0L) {
+                    scheduledBeatPlayJob = scope.launch {
+                        delay(waitBeatMs)
+                        val player = controller ?: return@launch
+                        if (player.playbackState == Player.STATE_IDLE) player.prepare()
+                        player.playWhenReady = true
+                        player.play()
+                    }
+                }
             }
             return
         }
@@ -552,7 +635,7 @@ class PlaybackCoordinator @Inject constructor(
         val targetPos = positionMs.coerceAtLeast(0L)
         if (mc.mediaItemCount > 0) {
             if (targetIdx != mc.currentMediaItemIndex) {
-                pendingRemoteAnchor = if (shouldPlay) {
+                pendingRemoteAnchor = if (shouldPlay && waitBeatMs == 0L) {
                     RemoteSyncAnchor(
                         generation = queueGeneration,
                         targetIndex = targetIdx,
@@ -563,16 +646,17 @@ class PlaybackCoordinator @Inject constructor(
                     null
                 }
                 lastRemoteSeekAtElapsedMs = SystemClock.elapsedRealtime()
-                mc.setPlaybackSpeed(1.0f)
+                mc.playbackParameters = basePlaybackParameters()
                 mc.seekTo(targetIdx, targetPos)
             } else if (!shouldPlay) {
                 // Stop buffering/playing cleanly when Host pauses or plays audio outside Songly.
                 pendingRemoteAnchor = null
-                if (kotlin.math.abs(mc.playbackParameters.speed - 1.0f) >= 0.005f) {
-                    mc.setPlaybackSpeed(1.0f)
+                val baseParams = basePlaybackParameters()
+                if (mc.playbackParameters != baseParams) {
+                    mc.playbackParameters = baseParams
                 }
             } else if (mc.playbackState != Player.STATE_READY) {
-                if (pendingRemoteAnchor == null) {
+                if (pendingRemoteAnchor == null && waitBeatMs == 0L) {
                     pendingRemoteAnchor = RemoteSyncAnchor(
                         generation = queueGeneration,
                         targetIndex = targetIdx,
@@ -586,30 +670,44 @@ class PlaybackCoordinator @Inject constructor(
                 val drift = kotlin.math.abs(livePos - targetPos)
                 val elapsedSinceSeek = nowElapsed - lastRemoteSeekAtElapsedMs
                 val seekCooldownElapsed = elapsedSinceSeek >= REMOTE_SEEK_COOLDOWN_MS
+                val baseParams = basePlaybackParameters()
                 val shouldExecuteHardSeek = (drift > REMOTE_HARD_SEEK_THRESHOLD_MS && seekCooldownElapsed && allowHardSeek) ||
                     (drift > 2_200L && seekCooldownElapsed) ||
                     (allowHardSeek && drift > 3_500L && elapsedSinceSeek >= 700L)
                 if (shouldExecuteHardSeek) {
                     lastRemoteSeekAtElapsedMs = nowElapsed
-                    if (kotlin.math.abs(mc.playbackParameters.speed - 1.0f) >= 0.005f) {
-                        mc.setPlaybackSpeed(1.0f)
+                    if (mc.playbackParameters != baseParams) {
+                        mc.playbackParameters = baseParams
                     }
                     mc.seekTo(targetPos)
                 } else if (seekCooldownElapsed) {
-                    val targetSpeed = speedHint.coerceIn(0.95f, 1.05f)
-                    if (kotlin.math.abs(mc.playbackParameters.speed - targetSpeed) >= 0.005f) {
-                        mc.setPlaybackSpeed(targetSpeed)
+                    val targetSpeed = (baseParams.speed * speedHint.coerceIn(0.95f, 1.05f)).coerceIn(0.75f, 1.15f)
+                    if (kotlin.math.abs(mc.playbackParameters.speed - targetSpeed) >= 0.005f ||
+                        kotlin.math.abs(mc.playbackParameters.pitch - baseParams.pitch) >= 0.005f
+                    ) {
+                        mc.playbackParameters = PlaybackParameters(targetSpeed, baseParams.pitch)
                     }
                 }
             }
-            if (shouldPlay && (!mc.isPlaying || !mc.playWhenReady)) {
+            if (shouldPlay && waitBeatMs > 0L) {
+                mc.playWhenReady = false
+                if (mc.playbackState == Player.STATE_IDLE) mc.prepare()
+                scheduledBeatPlayJob = scope.launch {
+                    delay(waitBeatMs)
+                    val player = controller ?: return@launch
+                    if (player.playbackState == Player.STATE_IDLE) player.prepare()
+                    player.playWhenReady = true
+                    player.play()
+                }
+            } else if (shouldPlay && (!mc.isPlaying || !mc.playWhenReady)) {
                 if (mc.playbackState == Player.STATE_IDLE) mc.prepare()
                 mc.playWhenReady = true
                 mc.play()
             } else if (!shouldPlay && (mc.isPlaying || mc.playWhenReady)) {
                 pendingRemoteAnchor = null
-                if (kotlin.math.abs(mc.playbackParameters.speed - 1.0f) >= 0.005f) {
-                    mc.setPlaybackSpeed(1.0f)
+                val baseParams = basePlaybackParameters()
+                if (mc.playbackParameters != baseParams) {
+                    mc.playbackParameters = baseParams
                 }
                 mc.playWhenReady = false
                 mc.pause()
@@ -753,7 +851,7 @@ class PlaybackCoordinator @Inject constructor(
             }
             return
         }
-        mc.setPlaybackSpeed(1.0f)
+        mc.playbackParameters = basePlaybackParameters()
         val items = tracks.map(MediaItemMapper::toMediaItem)
         mc.setMediaItems(items, startIndex.coerceAtLeast(0), startPositionMs)
         mc.prepare()
@@ -834,6 +932,19 @@ class PlaybackCoordinator @Inject constructor(
         }
         updateTickerState()
         maybeExtendInfiniteRadio(list, activeIndex)
+        maybePreResolveNextTrack(list, activeIndex)
+    }
+
+    private fun maybePreResolveNextTrack(list: List<Track>, activeIndex: Int) {
+        val next = list.getOrNull(activeIndex + 1) ?: return
+        if (next.id == lastPreResolvedTrackId) return
+        if (next.sourceUri.startsWith("content:") || next.sourceUri.startsWith("file:")) return
+        lastPreResolvedTrackId = next.id
+        preResolveJob?.cancel()
+        preResolveJob = scope.launch(Dispatchers.IO) {
+            delay(650L)
+            runCatching { resolver.resolve(next) }
+        }
     }
 
     private fun maybeExtendInfiniteRadio(list: List<Track>, activeIndex: Int) {

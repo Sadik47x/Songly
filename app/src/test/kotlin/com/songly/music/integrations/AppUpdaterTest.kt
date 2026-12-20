@@ -68,4 +68,22 @@ class AppUpdaterTest {
             parsed.apkUrl
         )
     }
+
+    @Test
+    fun `minVersionCode above installed forces mandatory update even without force boolean`() {
+        val minJson = """
+            {
+              "latestVersionCode": 6,
+              "latestVersionName": "1.0.4",
+              "minVersionCode": 6,
+              "apkUrl": "https://github.com/Sadik47x/Songly/releases/download/v1.0.4/Songly-v1.0.4.apk",
+              "notes": "Low-ping Cloudflare party sync + Vibe DSP"
+            }
+        """.trimIndent()
+        val parsed = UpdateManifestParser.parse(minJson, currentVersionCode = 5)
+        assertNotNull(parsed)
+        assertTrue(parsed!!.isMandatory)
+        assertEquals(6, parsed.latestVersionCode)
+        assertNull(UpdateManifestParser.parse(minJson, currentVersionCode = 6))
+    }
 }

@@ -48,8 +48,8 @@ android {
         applicationId = "com.songly.music"
         minSdk = 26
         targetSdk = 36
-        versionCode = 5
-        versionName = "1.0.3"
+        versionCode = 6
+        versionName = "1.0.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -60,6 +60,16 @@ android {
             "String",
             "CLOUD_FEEDBACK_URL",
             configString("CLOUD_FEEDBACK_URL", "https://applix-store.pages.dev/api/feedback")
+        )
+        buildConfigField(
+            "String",
+            "REMOTE_CONFIG_URL",
+            configString("REMOTE_CONFIG_URL", "https://applix-store.pages.dev/api/config?app=songly")
+        )
+        buildConfigField(
+            "String",
+            "SYNC_RELAY_WSS_URL",
+            configString("SYNC_RELAY_WSS_URL", "wss://songly-sync-relay.cinesync-party-worker.workers.dev")
         )
         buildConfigField("String", "DISCORD_APPLICATION_ID", configString("SONGLY_DISCORD_APP_ID"))
     }

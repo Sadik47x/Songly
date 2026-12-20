@@ -1,5 +1,11 @@
 package com.songly.music.ui.screens
 
+import android.app.Activity
+import android.content.Intent
+import android.speech.RecognizerIntent
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +34,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NorthWest
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
@@ -51,6 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -92,6 +100,7 @@ fun SearchScreen(
     onDownloadTrack: (Track) -> Unit,
     onRemoveDownload: (String) -> Unit
 ) {
+    val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     var draftQuery by rememberSaveable { mutableStateOf(uiState.query) }
     var searchFocused by remember { mutableStateOf(false) }
@@ -106,6 +115,32 @@ fun SearchScreen(
         focusManager.clearFocus()
         draftQuery = text
         onSubmitSearch(text)
+    }
+
+    val voiceSearchLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (spoken.isNotBlank()) {
+                selectAndSubmit(spoken)
+            }
+        }
+    }
+
+    fun launchVoiceSearch() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak a song title, artist, or lyrics…")
+        }
+        runCatching { voiceSearchLauncher.launch(intent) }
+            .onFailure {
+                Toast.makeText(context, "Voice search isn't available on this device", Toast.LENGTH_SHORT).show()
+            }
     }
 
     Column(
@@ -129,12 +164,21 @@ fun SearchScreen(
             placeholder = { Text("Search songs, lyrics, artists...") },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
             trailingIcon = {
-                if (draftQuery.isNotEmpty()) {
-                    IconButton(onClick = {
-                        draftQuery = ""
-                        onQueryChange("")
-                    }) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = ::launchVoiceSearch) {
+                        Icon(
+                            imageVector = Icons.Rounded.Mic,
+                            contentDescription = "Voice search",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    if (draftQuery.isNotEmpty()) {
+                        IconButton(onClick = {
+                            draftQuery = ""
+                            onQueryChange("")
+                        }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                        }
                     }
                 }
             },

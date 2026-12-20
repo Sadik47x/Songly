@@ -3,7 +3,9 @@ package com.songly.music.ui.screens
 import android.content.Intent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -27,12 +30,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
@@ -47,6 +52,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
@@ -55,15 +61,20 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -76,6 +87,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -94,6 +106,8 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import com.songly.music.ai.LyricCardTheme
+import com.songly.music.ai.LyricsShareCardRenderer
 import com.songly.music.core.model.AudioSourceType
 import com.songly.music.core.model.DownloadEntry
 import com.songly.music.core.model.DownloadStatus
@@ -108,6 +122,7 @@ import com.songly.music.core.ui.glass.songlyGlass
 import com.songly.music.lyrics.LyricsState
 import com.songly.music.social.FriendRecord
 import com.songly.music.social.FriendStatus
+import com.songly.music.social.SocialHandleHelper
 import com.songly.music.ui.components.SyncedLyricsPanel
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
@@ -118,6 +133,7 @@ private enum class PlayerViewMode(val label: String) {
     LYRICS("Lyrics")
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FullPlayerSheet(
     playbackState: PlaybackUiState,
@@ -146,11 +162,16 @@ fun FullPlayerSheet(
     onResetLyricsOffset: () -> Unit,
     onOpenAudioLab: () -> Unit,
     friends: List<FriendRecord> = emptyList(),
+    inRoomHandles: Set<String> = emptySet(),
+    invitedFriendHandles: Set<String> = emptySet(),
+    bassLevelRms: Float = 0f,
+    beatGlowEnabled: Boolean = true,
     partyPin: String = "",
     isInParty: Boolean = false,
     isPartyControlLocked: Boolean = false,
     partyHostName: String = "",
     onInviteFriend: (String) -> Unit = {},
+    onSendFriendRequest: (String) -> Unit = {},
     onStartHostPartyForShare: () -> String = { "" },
     onOpenPartyRoom: () -> Unit = {},
     onSetSleepTimerMinutes: (Int) -> Unit = {},
@@ -163,6 +184,9 @@ fun FullPlayerSheet(
     var scrubbingPosition by remember(track.id) { mutableFloatStateOf(-1f) }
     var showInviteDialog by remember { mutableStateOf(false) }
     var showSleepTimerDialog by remember { mutableStateOf(false) }
+    var selectedLyricsForShare by remember(track.id) { mutableStateOf<List<String>?>(null) }
+    var lyricsTheme by remember { mutableStateOf(LyricCardTheme.OBSIDIAN) }
+    var isRenderingLyricsCard by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val dragOffsetY = remember { Animatable(0f) }
     val dismissThresholdPx = with(LocalDensity.current) { 120.dp.toPx() }
@@ -355,12 +379,45 @@ fun FullPlayerSheet(
                 val squareSize = minOf(maxWidth, maxHeight)
                 when (mode) {
                     PlayerViewMode.ARTWORK -> {
-                        ArtworkCover(
-                            artworkUrl = track.artworkUrl,
-                            contentDescription = track.title,
-                            modifier = Modifier.size(squareSize),
-                            cornerRadius = 26.dp
+                        val targetBass = if (beatGlowEnabled && playbackState.isPlaying) bassLevelRms else 0f
+                        val smoothedBass by animateFloatAsState(
+                            targetValue = targetBass,
+                            animationSpec = tween(durationMillis = 120),
+                            label = "beat_glow"
                         )
+                        Box(
+                            modifier = Modifier.size(squareSize),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (smoothedBass > 0.02f) {
+                                val glowAlpha = (0.14f + smoothedBass * 0.36f).coerceIn(0f, 0.52f)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer {
+                                            val sc = 1.01f + smoothedBass * 0.07f
+                                            scaleX = sc
+                                            scaleY = sc
+                                        }
+                                        .background(
+                                            brush = Brush.radialGradient(
+                                                colors = listOf(
+                                                    accentColor.copy(alpha = glowAlpha),
+                                                    accentColor.copy(alpha = glowAlpha * 0.35f),
+                                                    Color.Transparent
+                                                )
+                                            ),
+                                            shape = RoundedCornerShape(34.dp)
+                                        )
+                                )
+                            }
+                            ArtworkCover(
+                                artworkUrl = track.artworkUrl,
+                                contentDescription = track.title,
+                                modifier = Modifier.fillMaxSize(0.95f),
+                                cornerRadius = 26.dp
+                            )
+                        }
                     }
                     PlayerViewMode.QUEUE -> {
                         val haptics = LocalHapticFeedback.current
@@ -609,7 +666,8 @@ fun FullPlayerSheet(
                             onRefresh = onRefreshLyrics,
                             onTranslate = onTranslateLyrics,
                             onAdjustOffset = onAdjustLyricsOffset,
-                            onResetOffset = onResetLyricsOffset
+                            onResetOffset = onResetLyricsOffset,
+                            onShareLyricsLines = { lines -> selectedLyricsForShare = lines }
                         )
                     }
                 }
@@ -920,49 +978,112 @@ fun FullPlayerSheet(
 
     if (showInviteDialog) {
         val acceptedFriends = remember(friends) { friends.filter { it.status == FriendStatus.ACCEPTED } }
-        AlertDialog(
+        var inviteQuery by remember { mutableStateOf("") }
+        var quickAddHandle by remember { mutableStateOf("") }
+        val filteredInviteFriends = remember(acceptedFriends, inviteQuery) {
+            val q = inviteQuery.trim().lowercase()
+            if (q.isBlank()) acceptedFriends else acceptedFriends.filter {
+                it.handle.contains(q, ignoreCase = true) ||
+                    it.displayName.contains(q, ignoreCase = true)
+            }
+        }
+        val inviteSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
             onDismissRequest = { showInviteDialog = false },
-            containerColor = Color(0xFF121218),
-            title = {
-                Text(
-                    text = "Listen Together",
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            sheetState = inviteSheetState,
+            containerColor = Color(0xFF121218)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Text(
-                        text = "Invite friends to sync \"${track.title}\" live without pausing playback.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.72f)
+                        text = "Listen Together",
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                        color = Color.White
                     )
                     if (partyPin.isNotBlank()) {
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)),
-                            modifier = Modifier.fillMaxWidth()
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
                         ) {
                             Text(
-                                text = "Active Room PIN: $partyPin",
+                                text = "PIN $partyPin",
                                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                                 color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                             )
                         }
                     }
-                    if (acceptedFriends.isNotEmpty()) {
-                        acceptedFriends.take(5).forEach { friend ->
+                }
+                Text(
+                    text = "Invite friends to sync \"${track.title}\" live without leaving or pausing.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.72f)
+                )
+
+                // Quick Add @username directly from player sheet
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = quickAddHandle,
+                        onValueChange = { quickAddHandle = SocialHandleHelper.filterTyping(it) },
+                        prefix = { Text("@") },
+                        placeholder = { Text("add friend_username") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = {
+                            onSendFriendRequest(quickAddHandle)
+                            quickAddHandle = ""
+                        },
+                        enabled = SocialHandleHelper.isValidHandle(quickAddHandle)
+                    ) { Text("Add") }
+                }
+
+                if (acceptedFriends.size > 4) {
+                    OutlinedTextField(
+                        value = inviteQuery,
+                        onValueChange = { inviteQuery = it },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                        placeholder = { Text("Search ${acceptedFriends.size} friends…") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                if (filteredInviteFriends.isNotEmpty()) {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(filteredInviteFriends, key = { it.handle }) { friend ->
+                            val inRoom = friend.handle.lowercase() in inRoomHandles
+                            val invited = friend.handle.lowercase() in invitedFriendHandles
                             Surface(
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(14.dp),
                                 color = Color(0xFF1A1A23),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
@@ -980,61 +1101,199 @@ fun FullPlayerSheet(
                                             color = Color.White.copy(alpha = 0.58f)
                                         )
                                     }
-                                    TextButton(
-                                        onClick = {
-                                            onInviteFriend(friend.handle)
-                                            showInviteDialog = false
+                                    when {
+                                        inRoom -> Surface(
+                                            color = Color(0xFF10B981).copy(alpha = 0.16f),
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.Check,
+                                                    contentDescription = null,
+                                                    tint = Color(0xFF10B981),
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Text(
+                                                    text = "In Room",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = Color(0xFF10B981)
+                                                )
+                                            }
                                         }
-                                    ) { Text("Invite") }
+                                        invited -> TextButton(onClick = { onInviteFriend(friend.handle) }) {
+                                            Text("Invited ✓")
+                                        }
+                                        else -> FilledTonalButton(onClick = { onInviteFriend(friend.handle) }) {
+                                            Text("Invite")
+                                        }
+                                    }
                                 }
                             }
                         }
-                    } else {
+                    }
+                } else {
+                    Text(
+                        text = if (acceptedFriends.isEmpty()) {
+                            "Add friends by @username above, or share a Room PIN right now."
+                        } else {
+                            "No friends matching \"$inviteQuery\""
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White.copy(alpha = 0.58f)
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val pin = partyPin.ifBlank { onStartHostPartyForShare() }
+                            if (pin.isNotBlank()) {
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(
+                                        Intent.EXTRA_TEXT,
+                                        "Join my Songly Party Sync! Room PIN: $pin — listening to ${track.title}"
+                                    )
+                                }
+                                context.startActivity(Intent.createChooser(shareIntent, "Share Party PIN"))
+                            }
+                            showInviteDialog = false
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Share PIN")
+                    }
+                    Button(
+                        onClick = {
+                            showInviteDialog = false
+                            onOpenPartyRoom()
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Party Room") }
+                }
+                Spacer(Modifier.height(10.dp))
+            }
+        }
+    }
+
+    val lyricsLinesToShare = selectedLyricsForShare
+    if (lyricsLinesToShare != null && lyricsLinesToShare.isNotEmpty()) {
+        val shareSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { if (!isRenderingLyricsCard) selectedLyricsForShare = null },
+            sheetState = shareSheetState,
+            containerColor = Color(0xFF121218)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text(
+                    text = "Lyrics Story Card",
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                    color = Color.White
+                )
+
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = Color(lyricsTheme.cardColor),
+                    border = BorderStroke(
+                        1.dp,
+                        if (lyricsTheme == LyricCardTheme.PAPER) Color.Black.copy(alpha = 0.1f)
+                        else Color.White.copy(alpha = 0.14f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
                         Text(
-                            text = "Add friends by @username in Party Room, or share a Room PIN right now.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.White.copy(alpha = 0.58f)
+                            text = "${track.title} · ${track.artist}",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color(lyricsTheme.subTextColor),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = lyricsLinesToShare.joinToString("\n"),
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = Color(lyricsTheme.textColor)
                         )
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                val pin = partyPin.ifBlank { onStartHostPartyForShare() }
-                                if (pin.isNotBlank()) {
-                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "text/plain"
-                                        putExtra(
-                                            Intent.EXTRA_TEXT,
-                                            "Join my Songly Party Sync! Room PIN: $pin — listening to ${track.title}"
-                                        )
-                                    }
-                                    context.startActivity(Intent.createChooser(shareIntent, "Share Party PIN"))
-                                }
-                                showInviteDialog = false
-                            },
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    LyricCardTheme.entries.forEach { t ->
+                        val active = t == lyricsTheme
+                        Surface(
+                            onClick = { lyricsTheme = t },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f) else Color.White.copy(alpha = 0.08f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (active) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.12f)
+                            ),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Share PIN")
+                            Text(
+                                text = t.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (active) MaterialTheme.colorScheme.primary else Color.White,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp)
+                            )
                         }
-                        Button(
-                            onClick = {
-                                showInviteDialog = false
-                                onOpenPartyRoom()
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("Party Room") }
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showInviteDialog = false }) { Text("Close") }
+
+                Button(
+                    onClick = {
+                        if (isRenderingLyricsCard) return@Button
+                        isRenderingLyricsCard = true
+                        scope.launch {
+                            val uri = LyricsShareCardRenderer.renderAndGetShareUri(
+                                context = context,
+                                track = track,
+                                lines = lyricsLinesToShare,
+                                theme = lyricsTheme
+                            )
+                            isRenderingLyricsCard = false
+                            selectedLyricsForShare = null
+                            if (uri != null) {
+                                val intent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "image/png"
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(Intent.createChooser(intent, "Share Lyrics Story"))
+                            }
+                        }
+                    },
+                    enabled = !isRenderingLyricsCard,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (isRenderingLyricsCard) "Rendering Card…" else "Share to Instagram / WhatsApp")
+                }
+                Spacer(Modifier.height(10.dp))
             }
-        )
+        }
     }
 
     if (showSleepTimerDialog) {

@@ -10,9 +10,12 @@ import androidx.media3.common.util.UnstableApi
 import com.songly.music.core.model.CrossmixMode
 import com.songly.music.core.model.DspSettingsSnapshot
 import java.nio.ByteBuffer
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tanh
 
@@ -29,6 +32,7 @@ class SonglyDspAudioProcessor(
     private val subBassFilter = BiquadFilter()
     private val crossmixFilter = BiquadFilter()
     private val vocalDuckFilter = BiquadFilter()
+    private val karaokeBassFilter = BiquadFilter(maxChannels = 2)
     private val bpmTracker = BeatBpmTracker()
 
     private var appliedSettings: DspSettingsSnapshot? = null
@@ -64,6 +68,22 @@ class SonglyDspAudioProcessor(
     private var echoFeedGain: Float = 1f
     private var echoOutL: Float = 0f
     private var echoOutR: Float = 0f
+
+    // Lazy stereo hall reverb taps for Slowed + Reverb & 8D ambient space
+    private var reverbRingL: FloatArray? = null
+    private var reverbRingR: FloatArray? = null
+    private var reverbRingSize: Int = 0
+    private var reverbWriteIdx: Int = 0
+    private var reverbLpL: Float = 0f
+    private var reverbLpR: Float = 0f
+    private var reverbOutL: Float = 0f
+    private var reverbOutR: Float = 0f
+
+    // 8D Orbit LFO phase & bass-glow tracker
+    private var orbitPhaseRad: Float = 0f
+    private var bassGlowLpState: Float = 0f
+    private var bassMeterSamplesAccumulated: Int = 0
+    private var bassMeterSumSquares: Double = 0.0
 
     // Envelope trackers
     private var normEnvelope = 0.18f
@@ -152,18 +172,26 @@ class SonglyDspAudioProcessor(
         val hasCrossmixFilter = !crossmixFilter.isBypassed
         val hasVocalDuck = !vocalDuckFilter.isBypassed
         val hasDubEcho = echoWetMix > 0.005f || echoDryLevel < 0.995f
+        val hasSlowedReverb = snapshot.slowedReverbEnabled
+        val hasEightD = channels == 2 && snapshot.eightDEnabled
+        val hasKaraoke = channels == 2 && snapshot.karaokeModeEnabled
         val needMetering = isPrimaryMeteringDeck && dspController.isMeteringObserved
+        val needBassGlow = isPrimaryMeteringDeck && snapshot.beatGlowEnabled && dspController.isPlayerGlowObserved
 
         // Zero-math pass-through when DSP features & Audio Lab meter are inactive (saves background CPU/battery)
         if (!snapshot.skipSilence &&
             !snapshot.loudnessNormalize &&
             !needMetering &&
+            !needBassGlow &&
             !eqOrBassActive &&
             !hasPreamp &&
             !hasSpatial &&
             !hasCrossmixFilter &&
             !hasVocalDuck &&
             !hasDubEcho &&
+            !hasSlowedReverb &&
+            !hasEightD &&
+            !hasKaraoke &&
             fadeInRemainingFrames <= 0
         ) {
             val out = replaceOutputBuffer(remaining)
@@ -203,10 +231,14 @@ class SonglyDspAudioProcessor(
             skippingSilence = false
         }
 
-        // Fast pass-through if zero DSP processing enabled
+        // Fast pass-through if zero audio-modifying DSP enabled
         if (!eqOrBassActive && !hasPreamp && !hasSpatial && !hasCrossmixFilter &&
-            !hasVocalDuck && !hasDubEcho && !snapshot.loudnessNormalize && fadeInRemainingFrames <= 0
+            !hasVocalDuck && !hasDubEcho && !hasSlowedReverb && !hasEightD && !hasKaraoke &&
+            !snapshot.loudnessNormalize && fadeInRemainingFrames <= 0
         ) {
+            if (needBassGlow) {
+                emitBassGlowFromBuffer(inputBuffer, frameCount, channels, isFloat, sampleRate)
+            }
             val out = replaceOutputBuffer(remaining)
             out.put(inputBuffer)
             out.flip()
@@ -216,6 +248,9 @@ class SonglyDspAudioProcessor(
 
         if (hasDubEcho) {
             ensureEchoBuffer(sampleRate)
+        }
+        if (hasSlowedReverb || hasEightD) {
+            ensureReverbBuffer(sampleRate)
         }
 
         if (snapshot.loudnessNormalize) {
@@ -232,6 +267,10 @@ class SonglyDspAudioProcessor(
 
         val out = replaceOutputBuffer(remaining)
         var outSquareSum = 0.0
+        var bassGlowSquareSum = 0.0
+        val bassAlpha = (2.0 * PI * 135.0 / sampleRate).coerceIn(0.005, 0.25).toFloat()
+        val orbitStepRad = (2.0 * PI * 0.14 / sampleRate).toFloat()
+        val anyStereoVibe = channels == 2 && (hasSpatial || hasDubEcho || hasSlowedReverb || hasEightD || hasKaraoke)
 
         for (frame in 0 until frameCount) {
             val fadeScalar = if (fadeInRemainingFrames > 0) {
@@ -243,16 +282,44 @@ class SonglyDspAudioProcessor(
                 1f
             }
 
-            if (channels == 2 && (hasSpatial || hasDubEcho)) {
+            if (anyStereoVibe) {
                 val rawL = readSampleNormalized(inputBuffer, isFloat) * totalGain
                 val rawR = readSampleNormalized(inputBuffer, isFloat) * totalGain
                 var fL = processChannelFilters(0, rawL, snapshot.eqEnabled, hasCrossmixFilter, hasVocalDuck)
                 var fR = processChannelFilters(1, rawR, snapshot.eqEnabled, hasCrossmixFilter, hasVocalDuck)
+                if (hasKaraoke) {
+                    val mid = 0.5f * (fL + fR)
+                    val side = 0.5f * (fL - fR) * 1.28f
+                    val lowBass = karaokeBassFilter.processSample(0, mid)
+                    val cleanedMid = lowBass + (mid - lowBass) * 0.14f
+                    fL = cleanedMid + side
+                    fR = cleanedMid - side
+                }
                 if (hasSpatial) {
                     val mid = 0.5f * (fL + fR)
                     val side = 0.5f * (fL - fR) * width
                     fL = mid + side
                     fR = mid - side
+                }
+                if (hasEightD) {
+                    orbitPhaseRad += orbitStepRad
+                    if (orbitPhaseRad >= (2.0 * PI).toFloat()) orbitPhaseRad -= (2.0 * PI).toFloat()
+                    val pan01 = 0.5f + 0.5f * sin(orbitPhaseRad)
+                    val theta = pan01 * (PI.toFloat() * 0.5f)
+                    val orbitGainL = 0.32f + 0.80f * cos(theta)
+                    val orbitGainR = 0.32f + 0.80f * sin(theta)
+                    fL *= orbitGainL
+                    fR *= orbitGainR
+                }
+                if (hasSlowedReverb || hasEightD) {
+                    val wetAmt = when {
+                        hasSlowedReverb && hasEightD -> 0.28f
+                        hasSlowedReverb -> 0.24f
+                        else -> 0.12f
+                    }
+                    processStereoHallReverb(fL, fR, sampleRate, wetAmt)
+                    fL = reverbOutL
+                    fR = reverbOutR
                 }
                 if (hasDubEcho) {
                     processDubEchoStereo(fL, fR)
@@ -264,10 +331,20 @@ class SonglyDspAudioProcessor(
                 writeSampleNormalized(out, outL, isFloat)
                 writeSampleNormalized(out, outR, isFloat)
                 outSquareSum += (outL * outL + outR * outR)
+                if (needBassGlow) {
+                    val mono = 0.5f * (outL + outR)
+                    bassGlowLpState += bassAlpha * (mono - bassGlowLpState)
+                    bassGlowSquareSum += bassGlowLpState * bassGlowLpState
+                }
             } else {
+                var monoSum = 0f
                 for (ch in 0 until channels) {
                     val raw = readSampleNormalized(inputBuffer, isFloat) * totalGain
                     var processed = processChannelFilters(ch, raw, snapshot.eqEnabled, hasCrossmixFilter, hasVocalDuck)
+                    if (hasSlowedReverb && ch == 0) {
+                        processStereoHallReverb(processed, processed, sampleRate, 0.24f)
+                        processed = reverbOutL
+                    }
                     if (hasDubEcho && ch == 0) {
                         processDubEchoStereo(processed, processed)
                         processed = echoOutL
@@ -275,6 +352,12 @@ class SonglyDspAudioProcessor(
                     val outSample = softLimit(processed * fadeScalar)
                     writeSampleNormalized(out, outSample, isFloat)
                     outSquareSum += outSample * outSample
+                    monoSum += outSample
+                }
+                if (needBassGlow) {
+                    val mono = monoSum / channels
+                    bassGlowLpState += bassAlpha * (mono - bassGlowLpState)
+                    bassGlowSquareSum += bassGlowLpState * bassGlowLpState
                 }
             }
         }
@@ -282,11 +365,16 @@ class SonglyDspAudioProcessor(
         out.flip()
         val processedRms = sqrt((outSquareSum / (frameCount * channels)).coerceAtLeast(0.0)).toFloat()
         emitMeter(processedRms, frameCount, sampleRate)
+        if (needBassGlow) {
+            val bassRms = sqrt((bassGlowSquareSum / frameCount).coerceAtLeast(0.0)).toFloat()
+            emitBassMeter(bassRms, frameCount, sampleRate)
+        }
     }
 
     override fun onFlush() {
         resetFiltersState()
         resetEchoState()
+        resetReverbState()
         silentFrameRun = 0
         skippingSilence = false
         fadeInRemainingFrames = 0
@@ -295,6 +383,7 @@ class SonglyDspAudioProcessor(
     override fun onReset() {
         resetFiltersState()
         resetEchoState()
+        resetReverbState()
         bpmTracker.reset()
         appliedSampleRate = -1
         appliedSettings = null
@@ -313,6 +402,8 @@ class SonglyDspAudioProcessor(
         subBassFilter.resetState()
         crossmixFilter.resetState()
         vocalDuckFilter.resetState()
+        karaokeBassFilter.resetState()
+        bassGlowLpState = 0f
     }
 
     private fun resetEchoState() {
@@ -320,6 +411,14 @@ class SonglyDspAudioProcessor(
         echoWriteFrame = 0
         echoLpL = 0f
         echoLpR = 0f
+    }
+
+    private fun resetReverbState() {
+        reverbRingL?.fill(0f)
+        reverbRingR?.fill(0f)
+        reverbWriteIdx = 0
+        reverbLpL = 0f
+        reverbLpR = 0f
     }
 
     private fun processChannelFilters(
@@ -357,6 +456,11 @@ class SonglyDspAudioProcessor(
         }
         val bassDb = snapshot.bassBoostStrength * 9.0f
         subBassFilter.configureLowShelf(sampleRate, 85.0, bassDb)
+        if (snapshot.karaokeModeEnabled) {
+            karaokeBassFilter.configureLowPass(sampleRate, 235.0, 0.707)
+        } else {
+            karaokeBassFilter.configureIdentity()
+        }
     }
 
     private fun syncCrossmixFilterIfNeeded(sampleRate: Int) {
@@ -590,6 +694,96 @@ class SonglyDspAudioProcessor(
             dspController.publishAudioLevel((blockRms * 2.4f).coerceIn(0f, 1f))
             meterSamplesAccumulated = 0
             meterSumSquares = 0.0
+        }
+    }
+
+    private fun ensureReverbBuffer(sampleRate: Int) {
+        // ~180ms ring buffer is enough for smooth diffuse hall early + late reflections without heavy RAM
+        val targetFrames = (sampleRate / 5).coerceIn(4_000, 16_000)
+        if (reverbRingL == null || reverbRingSize != targetFrames) {
+            reverbRingL = FloatArray(targetFrames)
+            reverbRingR = FloatArray(targetFrames)
+            reverbRingSize = targetFrames
+            reverbWriteIdx = 0
+            reverbLpL = 0f
+            reverbLpR = 0f
+        }
+    }
+
+    private fun processStereoHallReverb(inL: Float, inR: Float, sampleRate: Int, wetMix: Float) {
+        val ringL = reverbRingL
+        val ringR = reverbRingR
+        val size = reverbRingSize
+        if (ringL == null || ringR == null || size <= 200) {
+            reverbOutL = inL
+            reverbOutR = inR
+            return
+        }
+        val scale = sampleRate / 48_000f
+        val tapA = (1381f * scale).roundToInt().coerceIn(64, size - 2)
+        val tapB = (2111f * scale).roundToInt().coerceIn(64, size - 2)
+        val tapC = (2971f * scale).roundToInt().coerceIn(64, size - 2)
+        val tapD = (3797f * scale).roundToInt().coerceIn(64, size - 2)
+
+        val rdAL = ringL[(reverbWriteIdx - tapA + size) % size]
+        val rdBL = ringL[(reverbWriteIdx - tapB + size) % size]
+        val rdCR = ringR[(reverbWriteIdx - tapC + size) % size]
+        val rdDR = ringR[(reverbWriteIdx - tapD + size) % size]
+
+        val rawWetL = 0.50f * rdAL + 0.50f * rdCR
+        val rawWetR = 0.50f * rdBL + 0.50f * rdDR
+
+        reverbLpL += 0.34f * (rawWetL - reverbLpL)
+        reverbLpR += 0.34f * (rawWetR - reverbLpR)
+
+        // Cross-coupled feedback gives gentle stereo shimmer without booming low frequencies
+        ringL[reverbWriteIdx] = (inL * 0.78f + reverbLpR * 0.44f).coerceIn(-1.2f, 1.2f)
+        ringR[reverbWriteIdx] = (inR * 0.78f + reverbLpL * 0.44f).coerceIn(-1.2f, 1.2f)
+        reverbWriteIdx = (reverbWriteIdx + 1) % size
+
+        val dry = 1f - wetMix * 0.35f
+        reverbOutL = inL * dry + reverbLpL * wetMix
+        reverbOutR = inR * dry + reverbLpR * wetMix
+    }
+
+    private fun emitBassGlowFromBuffer(
+        buf: ByteBuffer,
+        frameCount: Int,
+        channels: Int,
+        isFloat: Boolean,
+        sampleRate: Int
+    ) {
+        val pos = buf.position()
+        val strideBytes = if (isFloat) 4 * channels else 2 * channels
+        val bassAlpha = (2.0 * PI * 135.0 / sampleRate).coerceIn(0.005, 0.25).toFloat()
+        var sumSq = 0.0
+        var f = 0
+        while (f < frameCount) {
+            val offset = pos + f * strideBytes
+            val mono = if (isFloat) {
+                if (channels >= 2) 0.5f * (buf.getFloat(offset) + buf.getFloat(offset + 4))
+                else buf.getFloat(offset)
+            } else {
+                if (channels >= 2) 0.5f * ((buf.getShort(offset) + buf.getShort(offset + 2)) / 32768f)
+                else buf.getShort(offset) / 32768f
+            }
+            bassGlowLpState += bassAlpha * (mono - bassGlowLpState)
+            sumSq += bassGlowLpState * bassGlowLpState
+            f++
+        }
+        val bassRms = sqrt((sumSq / frameCount).coerceAtLeast(0.0)).toFloat()
+        emitBassMeter(bassRms, frameCount, sampleRate)
+    }
+
+    private fun emitBassMeter(rms: Float, frameCount: Int, sampleRate: Int) {
+        if (!isPrimaryMeteringDeck || !dspController.isPlayerGlowObserved) return
+        bassMeterSamplesAccumulated += frameCount
+        bassMeterSumSquares += rms * rms * frameCount
+        if (bassMeterSamplesAccumulated >= (sampleRate / 24).coerceAtLeast(512)) {
+            val blockRms = sqrt((bassMeterSumSquares / bassMeterSamplesAccumulated).coerceAtLeast(0.0)).toFloat()
+            dspController.publishBassLevel((blockRms * 3.1f).coerceIn(0f, 1f))
+            bassMeterSamplesAccumulated = 0
+            bassMeterSumSquares = 0.0
         }
     }
 

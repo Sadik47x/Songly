@@ -16,6 +16,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
@@ -33,6 +35,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -51,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,7 +71,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.zIndex
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -220,7 +228,19 @@ private fun SonglyRoot(
     val settingsStatus by settingsVm.statusMessage.collectAsStateWithLifecycle()
     val isSendingFeedback by settingsVm.isSendingFeedback.collectAsStateWithLifecycle()
     val updateState by settingsVm.updateState.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) {
+                settingsVm.checkUpdatesOnLaunch()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val playbackState by playbackVm.uiState.collectAsStateWithLifecycle()
+    val dspState by playbackVm.dspState.collectAsStateWithLifecycle()
+    val bassLevelRms by playbackVm.bassLevelRms.collectAsStateWithLifecycle()
     val lyricsState by playbackVm.lyricsState.collectAsStateWithLifecycle()
     val downloads by playbackVm.downloads.collectAsStateWithLifecycle()
     val autoCutConfig by playbackVm.autoCutMixConfig.collectAsStateWithLifecycle()
@@ -314,7 +334,9 @@ private fun SonglyRoot(
     }
 
     LaunchedEffect(playerExpanded, playbackState.currentTrack != null) {
-        playbackVm.setHighPrecisionTicker(playerExpanded && playbackState.currentTrack != null)
+        val active = playerExpanded && playbackState.currentTrack != null
+        playbackVm.setHighPrecisionTicker(active)
+        playbackVm.setPlayerGlowObserved(active)
     }
 
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -517,6 +539,10 @@ private fun SonglyRoot(
                         onSpatialWidthChange = audioLabVm::setSpatialWidth,
                         onLoudnessChange = audioLabVm::setLoudnessNormalize,
                         onSkipSilenceChange = audioLabVm::setSkipSilence,
+                        onSlowedReverbChange = audioLabVm::setSlowedReverbEnabled,
+                        onEightDChange = audioLabVm::setEightDEnabled,
+                        onKaraokeModeChange = audioLabVm::setKaraokeModeEnabled,
+                        onBeatGlowChange = audioLabVm::setBeatGlowEnabled,
                         onCrossmixModeChange = audioLabVm::setCrossmixMode,
                         onCrossfadeSecondsChange = audioLabVm::setCrossfadeSeconds,
                         onResetDsp = audioLabVm::resetDsp
@@ -601,7 +627,8 @@ private fun SonglyRoot(
                         onJoinOnlineParty = socialVm::joinOnlineParty,
                         onSendReaction = socialVm::sendReaction,
                         onSendChat = socialVm::sendChat,
-                        onLeaveOrStop = socialVm::leaveOrStop
+                        onLeaveOrStop = socialVm::leaveOrStop,
+                        onSetPartyAudioOffsetMs = socialVm::setPartyAudioOffsetMs
                     )
                 }
             }
@@ -689,11 +716,16 @@ private fun SonglyRoot(
                         navController.navigate(ROUTE_AUDIO_LAB)
                     },
                     friends = socialState.friends,
+                    inRoomHandles = socialState.inRoomHandles,
+                    invitedFriendHandles = socialState.invitedFriendHandles,
+                    bassLevelRms = bassLevelRms,
+                    beatGlowEnabled = dspState.beatGlowEnabled,
                     partyPin = socialState.pairingPin,
                     isInParty = socialState.role != SyncRole.NONE,
                     isPartyControlLocked = isPartyHostOnlyLocked,
                     partyHostName = lockedHostLabel,
                     onInviteFriend = socialVm::inviteFriendToParty,
+                    onSendFriendRequest = socialVm::sendFriendRequest,
                     onStartHostPartyForShare = socialVm::startOwnPartyFromCurrent,
                     onOpenPartyRoom = {
                         playerExpanded = false
@@ -705,6 +737,56 @@ private fun SonglyRoot(
                     onSetSleepAfterCurrentTrack = playbackVm::setSleepAfterCurrentTrack,
                     onCancelSleepTimer = playbackVm::cancelSleepTimer
                 )
+            }
+
+            // Minimal clean floating Party Sync room notification pill
+            val topBanner = socialState.topBannerEvent
+            AnimatedVisibility(
+                visible = topBanner != null,
+                enter = fadeIn() + slideInVertically { -it },
+                exit = fadeOut() + slideOutVertically { -it },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .zIndex(12f)
+                    .statusBarsPadding()
+                    .padding(top = 10.dp, start = 18.dp, end = 18.dp)
+            ) {
+                topBanner?.let { banner ->
+                    Surface(
+                        onClick = {
+                            socialVm.dismissTopBanner()
+                            if (currentRoute != ROUTE_SOCIAL) {
+                                playerExpanded = false
+                                navController.navigate(ROUTE_SOCIAL) {
+                                    launchSingleTop = true
+                                }
+                            }
+                        },
+                        color = Color(0xFF15151E).copy(alpha = 0.94f),
+                        shape = RoundedCornerShape(24.dp),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (banner.isAccent) Color(0xFF10B981) else MaterialTheme.colorScheme.primary)
+                            )
+                            Text(
+                                text = banner.text,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -778,7 +860,10 @@ private fun SonglyRoot(
         )
     }
 
-    if (shouldShowWelcome && !welcomeDismissedThisSession) {
+    val pendingUpdate = updateState.updateInfo
+    val showPendingUpdate = pendingUpdate != null && (pendingUpdate.isMandatory || !updateState.dismissedSoft)
+
+    if (shouldShowWelcome && !welcomeDismissedThisSession && !showPendingUpdate) {
         SonglyAboutModal(
             versionName = BuildConfig.VERSION_NAME,
             onDismiss = {
@@ -788,8 +873,8 @@ private fun SonglyRoot(
         )
     }
 
-    val pendingUpdate = updateState.updateInfo
-    if (pendingUpdate != null && (pendingUpdate.isMandatory || !updateState.dismissedSoft)) {
+    if (showPendingUpdate) {
+        val pendingUpdate = pendingUpdate ?: return@SonglyRoot
         AlertDialog(
             onDismissRequest = {
                 if (!pendingUpdate.isMandatory) settingsVm.dismissSoftUpdate()

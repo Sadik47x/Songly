@@ -143,6 +143,7 @@ data class SonglySettings(
     val discordFxStyle: String = "WAVE",
     val telemetryEnabled: Boolean = true,
     val preferredChartCountry: String = "AUTO",
+    val partyAudioOffsetMs: Int = 0,
     val welcomeSeenVersion: Int = 0,
     val notifPrompted: Boolean = false
 )
@@ -180,6 +181,10 @@ class UserPreferencesRepository @Inject constructor(
         val DSP_SPATIAL_WIDTH = floatPreferencesKey("dsp_spatial_width")
         val DSP_LOUDNESS = booleanPreferencesKey("dsp_loudness")
         val DSP_SKIP_SILENCE = booleanPreferencesKey("dsp_skip_silence")
+        val DSP_SLOWED_REVERB = booleanPreferencesKey("dsp_slowed_reverb")
+        val DSP_EIGHT_D = booleanPreferencesKey("dsp_eight_d")
+        val DSP_KARAOKE_MODE = booleanPreferencesKey("dsp_karaoke_mode")
+        val DSP_BEAT_GLOW = booleanPreferencesKey("dsp_beat_glow")
         val LISTENBRAINZ_TOKEN = stringPreferencesKey("listenbrainz_token")
         val LASTFM_SESSION = stringPreferencesKey("lastfm_session_key")
         val LASTFM_USER = stringPreferencesKey("lastfm_username")
@@ -192,6 +197,7 @@ class UserPreferencesRepository @Inject constructor(
         val DISCORD_FX_STYLE = stringPreferencesKey("discord_fx_style")
         val TELEMETRY_ENABLED = booleanPreferencesKey("telemetry_enabled")
         val CHART_COUNTRY = stringPreferencesKey("preferred_chart_country")
+        val PARTY_OFFSET_MS = intPreferencesKey("party_audio_offset_ms")
         val WELCOME_SEEN_VERSION = intPreferencesKey("welcome_seen_version")
         val NOTIF_PROMPTED = booleanPreferencesKey("notif_prompted")
     }
@@ -211,7 +217,11 @@ class UserPreferencesRepository @Inject constructor(
             bassBoostStrength = (prefs[Keys.DSP_BASS_BOOST] ?: 0f).coerceIn(0f, 1f),
             spatialWidth = (prefs[Keys.DSP_SPATIAL_WIDTH] ?: 1.0f).coerceIn(0.5f, 1.6f),
             loudnessNormalize = prefs[Keys.DSP_LOUDNESS] ?: false,
-            skipSilence = prefs[Keys.DSP_SKIP_SILENCE] ?: false
+            skipSilence = prefs[Keys.DSP_SKIP_SILENCE] ?: false,
+            slowedReverbEnabled = prefs[Keys.DSP_SLOWED_REVERB] ?: false,
+            eightDEnabled = prefs[Keys.DSP_EIGHT_D] ?: false,
+            karaokeModeEnabled = prefs[Keys.DSP_KARAOKE_MODE] ?: false,
+            beatGlowEnabled = prefs[Keys.DSP_BEAT_GLOW] ?: true
         )
     }
 
@@ -253,6 +263,7 @@ class UserPreferencesRepository @Inject constructor(
             discordFxStyle = prefs[Keys.DISCORD_FX_STYLE] ?: "WAVE",
             telemetryEnabled = prefs[Keys.TELEMETRY_ENABLED] ?: true,
             preferredChartCountry = prefs[Keys.CHART_COUNTRY] ?: "AUTO",
+            partyAudioOffsetMs = (prefs[Keys.PARTY_OFFSET_MS] ?: 0).coerceIn(-250, 250),
             welcomeSeenVersion = prefs[Keys.WELCOME_SEEN_VERSION] ?: 0,
             notifPrompted = prefs[Keys.NOTIF_PROMPTED] ?: false
         )
@@ -340,6 +351,10 @@ class UserPreferencesRepository @Inject constructor(
             it[Keys.DSP_SPATIAL_WIDTH] = snapshot.spatialWidth.coerceIn(0.5f, 1.6f)
             it[Keys.DSP_LOUDNESS] = snapshot.loudnessNormalize
             it[Keys.DSP_SKIP_SILENCE] = snapshot.skipSilence
+            it[Keys.DSP_SLOWED_REVERB] = snapshot.slowedReverbEnabled
+            it[Keys.DSP_EIGHT_D] = snapshot.eightDEnabled
+            it[Keys.DSP_KARAOKE_MODE] = snapshot.karaokeModeEnabled
+            it[Keys.DSP_BEAT_GLOW] = snapshot.beatGlowEnabled
         }
     }
 
@@ -384,6 +399,10 @@ class UserPreferencesRepository @Inject constructor(
     suspend fun setPreferredChartCountry(countryCode: String) {
         val cleaned = countryCode.trim().uppercase().ifBlank { "AUTO" }
         context.userSettingsStore.edit { it[Keys.CHART_COUNTRY] = cleaned }
+    }
+
+    suspend fun setPartyAudioOffsetMs(offsetMs: Int) {
+        context.userSettingsStore.edit { it[Keys.PARTY_OFFSET_MS] = offsetMs.coerceIn(-250, 250) }
     }
 
     suspend fun setWelcomeSeenVersion(versionCode: Int) {

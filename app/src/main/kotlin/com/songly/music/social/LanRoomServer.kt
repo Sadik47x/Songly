@@ -28,10 +28,13 @@ class LanRoomServer(
     val hostName: String,
     val roomCode: String,
     val pairingPin: String,
+    private val hostHandle: String = "",
+    private val hostSenderId: String = "",
     private val hostStateProvider: () -> SyncEnvelope,
     private val onRemoteHandoff: (SyncEnvelope) -> Unit,
     private val onChatOrReaction: (SyncEnvelope) -> Unit,
-    private val onMembersChanged: (List<String>) -> Unit
+    private val onMembersChanged: (List<String>) -> Unit,
+    private val onClientControl: (SyncEnvelope) -> Unit = {}
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -75,6 +78,23 @@ class LanRoomServer(
 
     fun memberNames(): List<String> =
         listOf("$hostName (Host)") + peers.filter { it.authenticated }.map { it.displayName }
+
+    fun memberInfos(): List<RoomMemberInfo> =
+        listOf(
+            RoomMemberInfo(
+                senderId = hostSenderId,
+                displayName = hostName,
+                handle = hostHandle,
+                isHost = true
+            )
+        ) + peers.filter { it.authenticated }.map {
+            RoomMemberInfo(
+                senderId = it.senderId,
+                displayName = it.displayName,
+                handle = it.handle,
+                isHost = false
+            )
+        }
 
     fun stop() {
         acceptJob?.cancel()
@@ -229,6 +249,8 @@ class LanRoomServer(
                     return
                 }
                 peer.displayName = env.name.trim().ifBlank { "Guest" }
+                peer.senderId = env.senderId.ifBlank { peer.displayName }
+                peer.handle = env.senderHandle.trim()
                 peer.authenticated = true
 
                 val snapshot = hostStateProvider()
@@ -239,6 +261,7 @@ class LanRoomServer(
                             roomCode = roomCode,
                             hostName = hostName,
                             members = memberNames(),
+                            memberInfos = memberInfos(),
                             serverNowMs = System.currentTimeMillis(),
                             accepted = true
                         )
@@ -257,14 +280,23 @@ class LanRoomServer(
                     )
                 )
             }
+            "CLIENT_CONTROL" -> {
+                if (!peer.authenticated) return
+                onClientControl(env)
+            }
             "REACTION", "CHAT" -> {
                 if (!peer.authenticated) return
                 val stamped = env.copy(
                     hostName = peer.displayName,
+                    senderHandle = env.senderHandle.ifBlank { peer.handle },
                     serverNowMs = System.currentTimeMillis()
                 )
                 onChatOrReaction(stamped)
                 broadcast(stamped)
+            }
+            "LEAVE" -> {
+                peer.authenticated = false
+                peer.close()
             }
         }
     }
@@ -272,7 +304,14 @@ class LanRoomServer(
     private fun notifyMemberList() {
         val members = memberNames()
         onMembersChanged(members)
-        broadcast(SyncEnvelope(type = "MEMBERS", members = members, serverNowMs = System.currentTimeMillis()))
+        broadcast(
+            SyncEnvelope(
+                type = "MEMBERS",
+                members = members,
+                memberInfos = memberInfos(),
+                serverNowMs = System.currentTimeMillis()
+            )
+        )
     }
 
     private fun readHttpHeaderBlock(input: InputStream): ByteArray? {
@@ -313,6 +352,8 @@ class LanRoomServer(
     ) {
         @Volatile var authenticated: Boolean = false
         @Volatile var displayName: String = "Guest"
+        @Volatile var senderId: String = ""
+        @Volatile var handle: String = ""
         private val writeLock = Any()
 
         fun sendTextFrame(text: String) {
