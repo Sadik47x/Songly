@@ -11,7 +11,7 @@
 
 <p>
   <a href="https://github.com/Sadik47x/Songly/releases/latest">
-    <img src="https://img.shields.io/badge/Download-APK%20v1.0.5-10B981?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v1.0.5" />
+    <img src="https://img.shields.io/badge/Download-APK%20v1.0.6-10B981?style=for-the-badge&logo=android&logoColor=white" alt="Download APK v1.0.6" />
   </a>
   <a href="https://applix-store.pages.dev/apps/songly">
     <img src="https://img.shields.io/badge/Get%20on-Applix%20Store-18181B?style=for-the-badge" alt="Applix Store" />
@@ -44,7 +44,7 @@
 
 ## Install APK
 
-1. Download **`Songly-v1.0.5.apk`** from [**Applix Store**](https://applix-store.pages.dev/apps/songly) or [**GitHub Releases**](https://github.com/Sadik47x/Songly/releases/latest).
+1. Download **`Songly-v1.0.6.apk`** from [**Applix Store**](https://applix-store.pages.dev/apps/songly) or [**GitHub Releases**](https://github.com/Sadik47x/Songly/releases/latest).
 2. Open the APK on your Android device (**Android 8.0 Oreo** or newer) and tap **Install**.
 3. If Google Play Protect asks to scan an app installed outside the Play Store, allow the quick scan or choose **Install anyway** — Songly is open source and built directly from this repository.
 
@@ -55,12 +55,11 @@
 ## Features
 
 ### Playback, Search & Discovery
-- **Home, Live Charts & Country Switcher:** Real-time **Top 50** & **Trending 20** streaming charts with a one-tap country switcher (India, Global, US, UK, Bangladesh, Pakistan, and more), plus seasonal and mood shelves.
-- **History-Powered Featured For You:** Recommends similar tracks dynamically from your listening history and favorite artists alongside continuous radio queue extension.
-- **Multi-Source Engine:** Prioritizes YouTube Music audio with high-bitrate streaming fallbacks, Navidrome/Subsonic support, and your device's local library (`MediaStore` FLAC, WAV, ALAC, MP3).
-- **Lyric, Typo & Voice Search:** Find tracks by song name, artist, rough spelling/missing vowels, typed lyric phrases, or privacy-safe voice search (`RecognizerIntent`).
+- **Home, Daily Mixes, On Repeat & Live Charts:** Real-time **Top 50** & **Trending 20** streaming charts with country switcher, **Daily Mix 1–3**, 30-day **On Repeat**, and seasonal/mood shelves.
+- **Zero-Repeat Featured For You:** Recommends brand-new unheard tracks beyond your history & likes and rotates fresh selections across app launches and refreshes.
+- **Artist Profiles, Lyric/Mood Search & Swipe Gestures:** Rich artist pages (Popular Songs, Albums/EPs, Similar Artists), mood/genre & lyric/typo search across parallel sources, voice search (`RecognizerIntent`), swipe-right to **Play Next**, and swipe-left to **Like/Save**.
 - **Spotify Playlist Importer:** Paste any public Spotify playlist or album link (handles 100+ track playlists automatically, no Spotify login needed), rename playlists anytime, and download tracks for offline playback.
-- **Full Queue Control:** Drag-to-reorder tracks, play next, clear/shuffle, and optional mini-player toggle.
+- **Full Queue, Shuffle & Repeat Control:** In-place non-destructive shuffle, seamless `Repeat All` / `Repeat Once (1)` sync across Dual-Deck Crossmix, drag-to-reorder tracks, and optional mini-player toggle.
 
 ### Audio Lab, Smart DJ & Sleep Timer
 - **Dual-Deck Crossmix (`Deck A` / `Deck B`):** Beat-aware transitions with 6 selectable styles — **Smooth Blend**, **Pro Club Mix**, **Echo-Out Drop**, **Bass Swap**, **Filter Sweep**, and **Chill Drop**.
@@ -73,9 +72,9 @@
 - **4K Artwork & Adaptive Glow Player:** Ultra-HD CDN artwork upgrader (`1200x1200` Apple/YTM + `maxresdefault` YouTube fallback interceptor), layered Home hero banners, dynamic Palette accent extraction, sub-bass Beat-Reactive Player Glow (auto hardware-offload handoff), frosted glass blur (`RenderEffect`), Pure Black AMOLED theme, and smooth swipe-down collapse.
 - **Lyrics Engine v2 & Story Cards:** Multi-provider parallel fetching across Unison, BetterLyrics, YouLyPlus, LrcLib (two-pass), YouTube Music Official Lyrics, Paxsenix, SimpMusic, YouTube Captions & KuGou, with one-tap **Source Switcher**, **Manual Song Search**, `Aa` Romanization/Translation, `Normal/Large` typography toggle, animated instrumental `• • •` interlude dots, and auto-fit 1080x1920 PNG Story Cards.
 
-### Party Sync, Friends & Ecosystem
-- **Low-Ping Edge & Wi-Fi Direct Rooms:** Host or join synchronized listening rooms over encrypted Cloudflare Edge WebSockets + Wi-Fi Direct LAN shortcut (with EMQX & HTTPS fallback), min-RTT NTP clock compensation, Bluetooth/earbud offset slider, beat-locked playback, readable member avatars, and collapsible room invites.
-- **Permanent `@username` Registry & Zero-Knowledge PIN:** Cloudflare D1 permanent handles with 24h anti-abuse cooldown, silent auto-migration, 30-day persistent D1 friend inbox, and encrypted AES-GCM **Recovery PIN** restore across devices.
+### Party Sync, Blends, Friends & Ecosystem
+- **Low-Ping Edge & Hotspot/Wi-Fi Direct Rooms:** Host or join synchronized listening rooms over encrypted Cloudflare Edge WebSockets + automatic Wi-Fi Direct / hotspot LAN socket upgrade, min-RTT NTP clock compensation, Bluetooth offset slider, **Friend & Room Taste Blend (`% Match`)**, **Guest Queue Suggestions**, and collapsible room invites.
+- **Permanent `@username` Registry & Zero-Knowledge PIN:** Cloudflare D1 permanent handles with 24h cooldown, automatic `@username` rename sync to existing friends, 30-day persistent D1 friend inbox, and encrypted AES-GCM **Recovery PIN** restore across devices.
 - **Privacy-Safe Diagnostics & Ecosystem:** **Last.fm** scrobbling, **ListenBrainz**, **Discord Rich Presence** (via optional user token in Settings), **Android Auto** playback controls, opt-in anonymous daily usage batching, and direct in-app feedback connected to [Applix](https://applix-store.pages.dev).
 
 ---

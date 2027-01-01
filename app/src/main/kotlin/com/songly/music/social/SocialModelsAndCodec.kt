@@ -32,7 +32,8 @@ data class FriendRecord(
     val publicKeyB64: String = "",
     val activePartyPin: String = "",
     val activeTrackTitle: String = "",
-    val activeInviteAtMs: Long = 0L
+    val activeInviteAtMs: Long = 0L,
+    val tasteSignatureJson: String = ""
 )
 
 @Serializable
@@ -68,8 +69,9 @@ data class HandleClaimPayload(
 @Serializable
 data class SocialInboxEnvelope(
     val id: String = "",
-    val type: String, // FRIEND_REQUEST, FRIEND_ACCEPT, FRIEND_REMOVE, PARTY_INVITE
+    val type: String, // FRIEND_REQUEST, FRIEND_ACCEPT, FRIEND_REMOVE, HANDLE_RENAME, PARTY_INVITE, TASTE_SHARE
     val fromHandle: String = "",
+    val previousHandle: String = "",
     val fromDisplayName: String = "",
     val fromOwnerId: String = "",
     val senderPubKeyB64: String = "",
@@ -78,6 +80,7 @@ data class SocialInboxEnvelope(
     val inviteToken: String = "",
     val trackTitle: String = "",
     val trackArtist: String = "",
+    val tasteSignatureJson: String = "",
     val sentAtMs: Long = 0L
 )
 

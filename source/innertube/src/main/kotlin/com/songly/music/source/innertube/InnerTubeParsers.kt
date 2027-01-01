@@ -1,5 +1,8 @@
 package com.songly.music.source.innertube
 
+import com.songly.music.core.model.ArtistCollectionItem
+import com.songly.music.core.model.ArtistProfile
+import com.songly.music.core.model.ArtistSearchMatch
 import com.songly.music.core.model.ArtworkUrlUpgrader
 import com.songly.music.core.model.AudioQualityTier
 import com.songly.music.core.model.AudioSourceType
@@ -18,7 +21,16 @@ import kotlinx.serialization.json.longOrNull
 
 data class ParsedSearchResult(
     val tracks: List<Track>,
+    val artists: List<ArtistSearchMatch> = emptyList(),
+    val playlistBrowseIds: List<String> = emptyList(),
+    val continuationToken: String? = null,
     val didYouMeanQuery: String? = null
+)
+
+data class ParsedArtistPage(
+    val profile: ArtistProfile,
+    val topSongsBrowseId: String? = null,
+    val topSongsParams: String? = null
 )
 
 data class ParsedSuggestions(
@@ -50,6 +62,8 @@ object InnerTubeParsers {
         val topCards = mutableListOf<JsonObject>()
         collectObjectsByKey(root, "musicCardShelfRenderer", topCards)
         val topCardTracks = topCards.mapNotNull(::parseCardShelfTopTrack)
+        val topArtists = topCards.mapNotNull(::parseCardShelfArtist)
+        val cardPlaylistIds = topCards.mapNotNull(::parseCardShelfPlaylistBrowseId)
 
         val corrections = mutableListOf<JsonObject>()
         collectObjectsByKey(root, "didYouMeanRenderer", corrections)
@@ -65,11 +79,187 @@ object InnerTubeParsers {
         val collectors = mutableListOf<JsonObject>()
         collectObjectsByKey(root, "musicResponsiveListItemRenderer", collectors)
         val shelfTracks = collectors.mapNotNull(::parseResponsiveListItem)
+        val shelfArtists = collectors.mapNotNull(::parseResponsiveListArtist)
+        val shelfPlaylistIds = collectors.mapNotNull(::parseResponsiveListPlaylistBrowseId)
+
+        val shelves = mutableListOf<JsonObject>()
+        collectObjectsByKey(root, "musicShelfRenderer", shelves)
+        val continuation = shelves.firstNotNullOfOrNull { shelf ->
+            shelf["continuations"]?.jsonArrayOrNull()
+                ?.firstOrNull()?.jsonObjectOrNull()
+                ?.get("nextContinuationData")?.jsonObjectOrNull()
+                ?.get("continuation")?.jsonPrimitive?.contentOrNull
+                ?.takeIf { it.isNotBlank() }
+        }
 
         val merged = (topCardTracks + shelfTracks)
             .distinctBy { it.id }
             .take(limit)
-        return ParsedSearchResult(tracks = merged, didYouMeanQuery = correctedQuery)
+        val artists = (topArtists + shelfArtists)
+            .distinctBy { it.browseId }
+            .take(5)
+        val playlists = (cardPlaylistIds + shelfPlaylistIds)
+            .distinct()
+            .take(4)
+
+        return ParsedSearchResult(
+            tracks = merged,
+            artists = artists,
+            playlistBrowseIds = playlists,
+            continuationToken = continuation,
+            didYouMeanQuery = correctedQuery
+        )
+    }
+
+    fun parseArtistPage(
+        root: JsonElement,
+        browseId: String,
+        fallbackName: String = ""
+    ): ParsedArtistPage? {
+        val headers = mutableListOf<JsonObject>()
+        collectObjectsByKey(root, "musicImmersiveHeaderRenderer", headers)
+        collectObjectsByKey(root, "musicVisualHeaderRenderer", headers)
+        collectObjectsByKey(root, "musicResponsiveHeaderRenderer", headers)
+        val header = headers.firstOrNull()
+
+        val name = header?.get("title")?.extractRunsText()?.trim()?.takeIf { it.isNotBlank() }
+            ?: fallbackName.ifBlank { return null }
+        val subtitle = (header?.get("subscriptionButton")?.jsonObjectOrNull()
+            ?.get("subscribeButtonRenderer")?.jsonObjectOrNull()
+            ?.get("subscriberCountText")?.extractRunsText()
+            ?: header?.get("description")?.extractRunsText()
+            ?: "").trim()
+        val artwork = header?.let { h ->
+            extractLargestThumbnail(h["thumbnail"]?.jsonObjectOrNull()?.get("musicThumbnailRenderer"))
+                ?: extractLargestThumbnailFromList(
+                    h["thumbnail"]?.jsonObjectOrNull()?.get("thumbnails")?.jsonArrayOrNull()
+                )
+        }
+
+        val shelves = mutableListOf<JsonObject>()
+        collectObjectsByKey(root, "musicShelfRenderer", shelves)
+        val topShelfTracks = shelves.flatMap { shelf ->
+            shelf["contents"]?.jsonArrayOrNull().orEmpty().mapNotNull { el ->
+                el.jsonObjectOrNull()?.get("musicResponsiveListItemRenderer")?.jsonObjectOrNull()
+                    ?.let(::parseResponsiveListItem)
+            }
+        }.distinctBy { it.id }
+
+        val topSongsEndpoint = shelves.firstNotNullOfOrNull { shelf ->
+            val bottom = shelf["bottomEndpoint"]?.jsonObjectOrNull()
+                ?.get("browseEndpoint")?.jsonObjectOrNull()
+                ?: shelf["moreContentButton"]?.jsonObjectOrNull()
+                    ?.get("buttonRenderer")?.jsonObjectOrNull()
+                    ?.get("navigationEndpoint")?.jsonObjectOrNull()
+                    ?.get("browseEndpoint")?.jsonObjectOrNull()
+            val bId = bottom?.get("browseId")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: return@firstNotNullOfOrNull null
+            bId to bottom["params"]?.jsonPrimitive?.contentOrNull
+        }
+
+        val carousels = mutableListOf<JsonObject>()
+        collectObjectsByKey(root, "musicCarouselShelfRenderer", carousels)
+        val albums = mutableListOf<ArtistCollectionItem>()
+        val similarArtists = mutableListOf<ArtistCollectionItem>()
+
+        for (shelf in carousels) {
+            val sectionTitle = shelf["header"]?.jsonObjectOrNull()
+                ?.get("musicCarouselShelfBasicHeaderRenderer")?.jsonObjectOrNull()
+                ?.get("title")?.extractRunsText()?.lowercase().orEmpty()
+            val items = shelf["contents"]?.jsonArrayOrNull().orEmpty()
+            for (el in items) {
+                val twoRow = el.jsonObjectOrNull()?.get("musicTwoRowItemRenderer")?.jsonObjectOrNull() ?: continue
+                val navBrowse = twoRow["navigationEndpoint"]?.jsonObjectOrNull()
+                    ?.get("browseEndpoint")?.jsonObjectOrNull()
+                    ?.get("browseId")?.jsonPrimitive?.contentOrNull
+                    ?.takeIf { it.isNotBlank() }
+                    ?: continue
+                val itemTitle = twoRow["title"]?.extractRunsText()?.trim()?.takeIf { it.isNotBlank() } ?: continue
+                val itemSub = twoRow["subtitle"]?.extractRunsText()?.trim().orEmpty()
+                val itemArt = extractLargestThumbnail(
+                    twoRow["thumbnailRenderer"]?.jsonObjectOrNull()?.get("musicThumbnailRenderer")
+                )
+                val isArtistItem = navBrowse.startsWith("UC") ||
+                    sectionTitle.contains("artist") ||
+                    sectionTitle.contains("fans might also like")
+                val coll = ArtistCollectionItem(
+                    browseId = navBrowse,
+                    title = itemTitle,
+                    subtitle = itemSub,
+                    artworkUrl = itemArt,
+                    isArtist = isArtistItem
+                )
+                if (isArtistItem) {
+                    similarArtists += coll
+                } else {
+                    albums += coll
+                }
+            }
+        }
+
+        return ParsedArtistPage(
+            profile = ArtistProfile(
+                browseId = browseId,
+                name = name,
+                subtitle = subtitle,
+                artworkUrl = artwork,
+                topSongs = topShelfTracks,
+                albums = albums.distinctBy { it.browseId }.take(14),
+                similarArtists = similarArtists.distinctBy { it.browseId }.take(12)
+            ),
+            topSongsBrowseId = topSongsEndpoint?.first,
+            topSongsParams = topSongsEndpoint?.second
+        )
+    }
+
+    private fun parseCardShelfArtist(obj: JsonObject): ArtistSearchMatch? {
+        val browseId = obj["onTap"]?.jsonObjectOrNull()
+            ?.get("browseEndpoint")?.jsonObjectOrNull()
+            ?.get("browseId")?.jsonPrimitive?.contentOrNull
+            ?.takeIf { it.startsWith("UC") }
+            ?: return null
+        val name = obj["title"]?.extractRunsText()?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val subtitle = obj["subtitle"]?.extractRunsText()?.trim().orEmpty()
+        val art = extractLargestThumbnail(
+            obj["thumbnail"]?.jsonObjectOrNull()?.get("musicThumbnailRenderer")
+        )
+        return ArtistSearchMatch(browseId = browseId, name = name, subtitle = subtitle, artworkUrl = art)
+    }
+
+    private fun parseCardShelfPlaylistBrowseId(obj: JsonObject): String? {
+        val bId = obj["onTap"]?.jsonObjectOrNull()
+            ?.get("browseEndpoint")?.jsonObjectOrNull()
+            ?.get("browseId")?.jsonPrimitive?.contentOrNull
+            ?: return null
+        return bId.takeIf { it.startsWith("VL") || it.startsWith("OLAK") || it.startsWith("RDCLAK") }
+    }
+
+    private fun parseResponsiveListArtist(obj: JsonObject): ArtistSearchMatch? {
+        val browseId = obj["navigationEndpoint"]?.jsonObjectOrNull()
+            ?.get("browseEndpoint")?.jsonObjectOrNull()
+            ?.get("browseId")?.jsonPrimitive?.contentOrNull
+            ?.takeIf { it.startsWith("UC") }
+            ?: return null
+        val flexColumns = obj["flexColumns"]?.jsonArrayOrNull().orEmpty()
+        val name = flexColumns.getOrNull(0)?.jsonObjectOrNull()
+            ?.get("musicResponsiveListItemFlexColumnRenderer")?.jsonObjectOrNull()
+            ?.get("text")?.extractRunsText()?.trim()?.takeIf { it.isNotBlank() }
+            ?: return null
+        val sub = flexColumns.getOrNull(1)?.jsonObjectOrNull()
+            ?.get("musicResponsiveListItemFlexColumnRenderer")?.jsonObjectOrNull()
+            ?.get("text")?.extractRunsText()?.trim().orEmpty()
+        val art = extractLargestThumbnail(
+            obj["thumbnail"]?.jsonObjectOrNull()?.get("musicThumbnailRenderer")
+        )
+        return ArtistSearchMatch(browseId = browseId, name = name, subtitle = sub, artworkUrl = art)
+    }
+
+    private fun parseResponsiveListPlaylistBrowseId(obj: JsonObject): String? {
+        val bId = obj["navigationEndpoint"]?.jsonObjectOrNull()
+            ?.get("browseEndpoint")?.jsonObjectOrNull()
+            ?.get("browseId")?.jsonPrimitive?.contentOrNull
+            ?: return null
+        return bId.takeIf { it.startsWith("VL") || it.startsWith("OLAK") || it.startsWith("RDCLAK") }
     }
 
     fun parseMusicSearchSuggestions(root: JsonElement): ParsedSuggestions {

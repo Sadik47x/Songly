@@ -3,6 +3,7 @@ package com.songly.music.social
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -19,13 +20,15 @@ data class DiscoveredLanDevice(
 )
 
 /**
- * Zero-cloud Wi-Fi device discovery via Android [NsdManager] advertising `_songly._tcp.`.
+ * Zero-cloud Wi-Fi device discovery via Android [NsdManager] advertising `_songly._tcp.`
+ * with defensive [WifiManager.MulticastLock] management for router & hotspot links.
  */
 @Singleton
 class LanDiscoveryManager @Inject constructor(
-    @ApplicationContext context: Context
+    @ApplicationContext private val context: Context
 ) {
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
+    private val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
     private val _devices = MutableStateFlow<List<DiscoveredLanDevice>>(emptyList())
     val devices: StateFlow<List<DiscoveredLanDevice>> = _devices.asStateFlow()
@@ -35,10 +38,31 @@ class LanDiscoveryManager @Inject constructor(
 
     private var regListener: NsdManager.RegistrationListener? = null
     private var discListener: NsdManager.DiscoveryListener? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+
+    private fun acquireMulticastLock() {
+        runCatching {
+            val lock = multicastLock ?: wifiManager?.createMulticastLock("songly_lan_mdns")?.apply {
+                setReferenceCounted(false)
+            }?.also { multicastLock = it }
+            if (lock != null && !lock.isHeld) {
+                lock.acquire()
+            }
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        runCatching {
+            if (multicastLock?.isHeld == true && regListener == null && discListener == null) {
+                multicastLock?.release()
+            }
+        }
+    }
 
     fun registerHost(serviceName: String, port: Int) {
         unregisterHost()
         val mgr = nsdManager ?: return
+        acquireMulticastLock()
         val info = NsdServiceInfo().apply {
             this.serviceName = serviceName
             this.serviceType = SERVICE_TYPE
@@ -65,11 +89,13 @@ class LanDiscoveryManager @Inject constructor(
         val listener = regListener ?: return
         regListener = null
         runCatching { mgr.unregisterService(listener) }
+        releaseMulticastLock()
     }
 
     fun startDiscovery() {
         stopDiscovery()
         val mgr = nsdManager ?: return
+        acquireMulticastLock()
         _devices.value = emptyList()
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {
@@ -132,6 +158,7 @@ class LanDiscoveryManager @Inject constructor(
         if (listener != null) {
             runCatching { mgr.stopServiceDiscovery(listener) }
         }
+        releaseMulticastLock()
     }
 
     private companion object {

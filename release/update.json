@@ -1,9 +1,9 @@
 {
-  "latestVersionCode": 7,
-  "latestVersionName": "1.0.5",
-  "minVersionCode": 7,
+  "latestVersionCode": 8,
+  "latestVersionName": "1.0.6",
+  "minVersionCode": 8,
   "force": true,
-  "apkUrl": "https://github.com/Sadik47x/Songly/releases/download/v1.0.5/Songly-v1.0.5.apk",
+  "apkUrl": "https://github.com/Sadik47x/Songly/releases/download/v1.0.6/Songly-v1.0.6.apk",
   "releaseUrl": "https://github.com/Sadik47x/Songly/releases/latest",
-  "notes": "Fixed Beat Glow (auto-offload disable + bright outer aura), 4K/Ultra-HD album art & layered Home banners, permanent Cloudflare D1 @username registry with Recovery PIN + 24h cooldown + silent auto-migration, Lyrics Engine v2 (YouTube Official, Captions, YouLyPlus, Paxsenix, source switcher & manual search), Lyrics Story Card overlap fix, and clean Party Sync room headers & member cards."
+  "notes": "Daily Mixes 1-3 & 30-Day On Repeat shelves, zero-repeat rotating Featured For You, upgraded artist/mood/genre Search + full Artist Profile pages, swipe-to-queue & swipe-to-like track rows, Friend Blend % match + live Party Room Blend, Guest Queue Suggestions, fixed Shuffle & Repeat/Repeat-Once playback controls, hotspot/Wi-Fi Direct LAN Party Sync auto-upgrade, auto @username rename sync to friends, and IST telemetry timestamps."
 }

@@ -496,6 +496,14 @@ class SonglyMediaService : MediaLibraryService() {
                 }
             }
         }
+
+        override fun onRepeatModeChanged(repeatMode: Int) {
+            if (repeatMode == Player.REPEAT_MODE_ONE) {
+                crossmixScheduler.cancelAndReset()
+            } else {
+                crossmixScheduler.onManualDiscontinuityOrQueueMutation()
+            }
+        }
     }
 
     private fun beginOrResumePlayTimer() {

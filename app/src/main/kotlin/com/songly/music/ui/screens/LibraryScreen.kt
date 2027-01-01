@@ -78,6 +78,8 @@ fun LibraryScreen(
     observePlaylistTracks: (String) -> StateFlow<List<Track>>,
     onPlayQueue: (List<Track>, Int) -> Unit,
     onPlayNext: (Track) -> Unit,
+    onToggleLike: (Track) -> Unit = {},
+    onOpenArtist: (String, String) -> Unit = { _, _ -> },
     onAddToPlaylist: (Track) -> Unit,
     onDownloadTrack: (Track) -> Unit,
     onRemoveDownload: (String) -> Unit,
@@ -165,6 +167,11 @@ fun LibraryScreen(
                             isCurrentTrack = track.id == currentTrackId,
                             onClick = { onPlayQueue(playlistTracks, idx) },
                             onPlayNext = { onPlayNext(track) },
+                            onToggleLike = { onToggleLike(track) },
+                            onViewArtist = {
+                                val primary = track.artist.split(",", "&", "feat.", "ft.", ignoreCase = true).first().trim()
+                                if (primary.isNotBlank()) onOpenArtist(primary, "")
+                            },
                             downloadEntry = downloads[track.id],
                             onDownloadClick = { onDownloadTrack(track) },
                             onRemoveDownloadClick = { onRemoveDownload(track.id) },
@@ -417,6 +424,11 @@ fun LibraryScreen(
                         isCurrentTrack = track.id == currentTrackId,
                         onClick = { onPlayQueue(tracksForTab, idx) },
                         onPlayNext = { onPlayNext(track) },
+                        onToggleLike = { onToggleLike(track) },
+                        onViewArtist = {
+                            val primary = track.artist.split(",", "&", "feat.", "ft.", ignoreCase = true).first().trim()
+                            if (primary.isNotBlank()) onOpenArtist(primary, "")
+                        },
                         onAddToPlaylist = { onAddToPlaylist(track) },
                         downloadEntry = downloads[track.id],
                         onDownloadClick = { onDownloadTrack(track) },

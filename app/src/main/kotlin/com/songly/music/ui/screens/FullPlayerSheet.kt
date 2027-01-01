@@ -176,13 +176,15 @@ fun FullPlayerSheet(
     isInParty: Boolean = false,
     isPartyControlLocked: Boolean = false,
     partyHostName: String = "",
+    queueRequesters: Map<String, String> = emptyMap(),
     onInviteFriend: (String) -> Unit = {},
     onSendFriendRequest: (String) -> Unit = {},
     onStartHostPartyForShare: () -> String = { "" },
     onOpenPartyRoom: () -> Unit = {},
     onSetSleepTimerMinutes: (Int) -> Unit = {},
     onSetSleepAfterCurrentTrack: (Boolean) -> Unit = {},
-    onCancelSleepTimer: () -> Unit = {}
+    onCancelSleepTimer: () -> Unit = {},
+    onOpenArtist: (String, String) -> Unit = { _, _ -> }
 ) {
     val track = playbackState.currentTrack ?: return
     val context = LocalContext.current
@@ -634,6 +636,7 @@ fun FullPlayerSheet(
                                             .weight(1f)
                                             .padding(horizontal = 10.dp)
                                     ) {
+                                        val requestedBy = queueRequesters[qTrack.id]
                                         Text(
                                             text = qTrack.title,
                                             style = MaterialTheme.typography.titleMedium,
@@ -642,7 +645,11 @@ fun FullPlayerSheet(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = qTrack.artist,
+                                            text = if (!requestedBy.isNullOrBlank()) {
+                                                "${qTrack.artist} · Requested by $requestedBy"
+                                            } else {
+                                                qTrack.artist
+                                            },
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = Color.White.copy(alpha = 0.7f),
                                             maxLines = 1,
@@ -759,12 +766,24 @@ fun FullPlayerSheet(
                         maxLines = 1,
                         modifier = Modifier.basicMarquee()
                     )
+                    val clickableArtist = track.artist.isNotBlank() && !track.artist.equals("Unknown Artist", ignoreCase = true)
                     Text(
-                        text = track.artist,
+                        text = if (clickableArtist) "${track.artist} ›" else track.artist,
                         style = MaterialTheme.typography.titleMedium,
-                        color = Color.White.copy(alpha = 0.72f),
+                        color = Color.White.copy(alpha = if (clickableArtist) 0.86f else 0.72f),
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = if (clickableArtist) {
+                            Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    val primary = track.artist.split(",", "&", "feat.", "ft.", ignoreCase = true).first().trim()
+                                    if (primary.isNotBlank()) onOpenArtist(primary, "")
+                                }
+                                .padding(vertical = 2.dp)
+                        } else {
+                            Modifier
+                        }
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -924,16 +943,39 @@ fun FullPlayerSheet(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onToggleShuffle, enabled = !isPartyControlLocked) {
-                    Icon(
-                        imageVector = Icons.Rounded.Shuffle,
-                        contentDescription = "Shuffle",
-                        tint = when {
-                            isPartyControlLocked -> Color.White.copy(alpha = 0.28f)
-                            playbackState.shuffleEnabled -> MaterialTheme.colorScheme.primary
-                            else -> Color.White.copy(alpha = 0.7f)
-                        }
-                    )
+                val playerHaptics = LocalHapticFeedback.current
+                IconButton(
+                    onClick = {
+                        playerHaptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        val nextState = if (!playbackState.shuffleEnabled) "Shuffle On" else "Shuffle Off"
+                        android.widget.Toast.makeText(context, nextState, android.widget.Toast.LENGTH_SHORT).show()
+                        onToggleShuffle()
+                    },
+                    enabled = !isPartyControlLocked
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (playbackState.shuffleEnabled && !isPartyControlLocked) {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                                } else {
+                                    Color.Transparent
+                                }
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shuffle,
+                            contentDescription = "Shuffle",
+                            tint = when {
+                                isPartyControlLocked -> Color.White.copy(alpha = 0.28f)
+                                playbackState.shuffleEnabled -> MaterialTheme.colorScheme.primary
+                                else -> Color.White.copy(alpha = 0.72f)
+                            }
+                        )
+                    }
                 }
                 IconButton(
                     onClick = onSkipPrevious,
@@ -990,21 +1032,47 @@ fun FullPlayerSheet(
                         modifier = Modifier.size(36.dp)
                     )
                 }
-                IconButton(onClick = onCycleRepeat, enabled = !isPartyControlLocked) {
+                IconButton(
+                    onClick = {
+                        playerHaptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        val nextLabel = when (playbackState.repeatMode) {
+                            RepeatMode.OFF -> "Repeat Queue"
+                            RepeatMode.ALL -> "Repeat Current Song"
+                            RepeatMode.ONE -> "Repeat Off"
+                        }
+                        android.widget.Toast.makeText(context, nextLabel, android.widget.Toast.LENGTH_SHORT).show()
+                        onCycleRepeat()
+                    },
+                    enabled = !isPartyControlLocked
+                ) {
                     val icon = if (playbackState.repeatMode == RepeatMode.ONE) {
                         Icons.Rounded.RepeatOne
                     } else {
                         Icons.Rounded.Repeat
                     }
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = "Repeat mode",
-                        tint = when {
-                            isPartyControlLocked -> Color.White.copy(alpha = 0.28f)
-                            playbackState.repeatMode != RepeatMode.OFF -> MaterialTheme.colorScheme.primary
-                            else -> Color.White.copy(alpha = 0.7f)
-                        }
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (playbackState.repeatMode != RepeatMode.OFF && !isPartyControlLocked) {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                                } else {
+                                    Color.Transparent
+                                }
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = "Repeat mode",
+                            tint = when {
+                                isPartyControlLocked -> Color.White.copy(alpha = 0.28f)
+                                playbackState.repeatMode != RepeatMode.OFF -> MaterialTheme.colorScheme.primary
+                                else -> Color.White.copy(alpha = 0.72f)
+                            }
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(10.dp))

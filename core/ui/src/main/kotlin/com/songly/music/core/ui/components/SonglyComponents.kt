@@ -1,10 +1,16 @@
 package com.songly.music.core.ui.components
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,6 +18,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,11 +31,13 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material3.CircularProgressIndicator
@@ -44,6 +53,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,15 +64,21 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.songly.music.core.model.ArtworkUrlUpgrader
 import com.songly.music.core.model.AudioBadge
 import com.songly.music.core.model.AudioSourceType
+import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 import com.songly.music.core.model.DownloadEntry
 import com.songly.music.core.model.DownloadStatus
 import com.songly.music.core.model.Track
@@ -113,6 +129,8 @@ fun TrackListRow(
     isCurrentTrack: Boolean,
     onClick: () -> Unit,
     onPlayNext: () -> Unit,
+    onToggleLike: (() -> Unit)? = null,
+    onViewArtist: (() -> Unit)? = null,
     onAddToPlaylist: (() -> Unit)? = null,
     downloadEntry: DownloadEntry? = null,
     onDownloadClick: (() -> Unit)? = null,
@@ -128,143 +146,242 @@ fun TrackListRow(
         },
         label = "track_title_color"
     )
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val swipeOffsetX = remember { Animatable(0f) }
+    val maxDragPx = with(density) { 96.dp.toPx() }
+    val triggerPx = with(density) { 54.dp.toPx() }
 
-    Row(
+    Box(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .background(
-                if (isCurrentTrack) {
-                    MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-                } else {
-                    Color.Transparent
-                }
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            ArtworkCover(
-                artworkUrl = track.artworkUrl,
-                contentDescription = track.title,
-                modifier = Modifier.size(52.dp),
-                cornerRadius = 12.dp
-            )
-            if (isCurrentTrack) {
-                Box(
-                    modifier = Modifier
-                        .size(52.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.Black.copy(alpha = 0.48f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.GraphicEq,
-                        contentDescription = "Now Playing",
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                }
-            }
-        }
-
-        Spacer(Modifier.width(12.dp))
-
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = track.title,
-                style = MaterialTheme.typography.titleMedium,
-                color = titleColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Spacer(Modifier.height(2.dp))
+        if (swipeOffsetX.value > 8f) {
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(Color(0xFF10B981).copy(alpha = 0.22f))
+                    .padding(horizontal = 18.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                SourceBadge(sourceType = track.sourceType)
-                if (downloadEntry?.status == DownloadStatus.COMPLETED) {
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = "Downloaded",
-                        tint = Color(0xFF10B981),
-                        modifier = Modifier.size(14.dp)
-                    )
-                } else if (downloadEntry?.status == DownloadStatus.DOWNLOADING ||
-                    downloadEntry?.status == DownloadStatus.QUEUED
-                ) {
-                    CircularProgressIndicator(
-                        progress = { (downloadEntry.progressPercent / 100f).coerceIn(0.05f, 1f) },
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(13.dp),
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                    contentDescription = "Play Next",
+                    tint = Color(0xFF34D399)
+                )
+                Spacer(Modifier.width(8.dp))
                 Text(
-                    text = if (track.durationMs > 0L) {
-                        "${track.artist} • ${track.formattedDuration}"
-                    } else {
-                        track.artist
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
+                    text = "Play Next",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                    color = Color(0xFF34D399)
+                )
+            }
+        } else if (swipeOffsetX.value < -8f && onToggleLike != null) {
+            Row(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(Color(0xFFF43F5E).copy(alpha = 0.22f))
+                    .padding(horizontal = 18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End
+            ) {
+                Text(
+                    text = if (track.isLiked) "Unlike" else "Like",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                    color = Color(0xFFFB7185)
+                )
+                Spacer(Modifier.width(8.dp))
+                Icon(
+                    imageVector = Icons.Rounded.Favorite,
+                    contentDescription = "Like",
+                    tint = Color(0xFFFB7185)
                 )
             }
         }
 
-        Box {
-            IconButton(onClick = { menuExpanded = true }) {
-                Icon(
-                    imageVector = Icons.Rounded.MoreVert,
-                    contentDescription = "Track options",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            DropdownMenu(
-                expanded = menuExpanded,
-                onDismissRequest = { menuExpanded = false }
-            ) {
-                DropdownMenuItem(
-                    text = { Text("Play Next") },
-                    leadingIcon = { Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = null) },
-                    onClick = {
-                        menuExpanded = false
-                        onPlayNext()
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .offset { IntOffset(swipeOffsetX.value.roundToInt(), 0) }
+                .clip(RoundedCornerShape(16.dp))
+                .background(
+                    if (isCurrentTrack) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                    } else if (swipeOffsetX.value != 0f) {
+                        MaterialTheme.colorScheme.surfaceContainerLow
+                    } else {
+                        Color.Transparent
                     }
                 )
-                if (onAddToPlaylist != null) {
-                    DropdownMenuItem(
-                        text = { Text("Add to Playlist") },
-                        leadingIcon = { Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onAddToPlaylist()
+                .draggable(
+                    orientation = Orientation.Horizontal,
+                    state = rememberDraggableState { delta ->
+                        val minX = if (onToggleLike != null) -maxDragPx else 0f
+                        val next = (swipeOffsetX.value + delta).coerceIn(minX, maxDragPx)
+                        scope.launch { swipeOffsetX.snapTo(next) }
+                    },
+                    onDragStopped = {
+                        val settled = swipeOffsetX.value
+                        if (settled >= triggerPx) {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onPlayNext()
+                        } else if (settled <= -triggerPx && onToggleLike != null) {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onToggleLike()
                         }
+                        scope.launch {
+                            swipeOffsetX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
+                        }
+                    }
+                )
+                .clickable(onClick = onClick)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                ArtworkCover(
+                    artworkUrl = track.artworkUrl,
+                    contentDescription = track.title,
+                    modifier = Modifier.size(52.dp),
+                    cornerRadius = 12.dp
+                )
+                if (isCurrentTrack) {
+                    Box(
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.Black.copy(alpha = 0.48f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.GraphicEq,
+                            contentDescription = "Now Playing",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = track.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = titleColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(2.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SourceBadge(sourceType = track.sourceType)
+                    if (downloadEntry?.status == DownloadStatus.COMPLETED) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = "Downloaded",
+                            tint = Color(0xFF10B981),
+                            modifier = Modifier.size(14.dp)
+                        )
+                    } else if (downloadEntry?.status == DownloadStatus.DOWNLOADING ||
+                        downloadEntry?.status == DownloadStatus.QUEUED
+                    ) {
+                        CircularProgressIndicator(
+                            progress = { (downloadEntry.progressPercent / 100f).coerceIn(0.05f, 1f) },
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(13.dp),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Text(
+                        text = if (track.durationMs > 0L) {
+                            "${track.artist} • ${track.formattedDuration}"
+                        } else {
+                            track.artist
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                 }
-                if (track.sourceType != AudioSourceType.LOCAL) {
-                    if (downloadEntry?.status == DownloadStatus.COMPLETED && onRemoveDownloadClick != null) {
+            }
+
+            Box {
+                IconButton(onClick = { menuExpanded = true }) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "Track options",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Play Next") },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = null) },
+                        onClick = {
+                            menuExpanded = false
+                            onPlayNext()
+                        }
+                    )
+                    if (onToggleLike != null) {
                         DropdownMenuItem(
-                            text = { Text("Remove Download") },
-                            leadingIcon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null) },
+                            text = { Text(if (track.isLiked) "Remove from Liked" else "Like Song") },
+                            leadingIcon = { Icon(Icons.Rounded.Favorite, contentDescription = null) },
                             onClick = {
                                 menuExpanded = false
-                                onRemoveDownloadClick()
+                                onToggleLike()
                             }
                         )
-                    } else if (onDownloadClick != null) {
+                    }
+                    if (onViewArtist != null && track.artist.isNotBlank() && !track.artist.equals("Unknown Artist", true)) {
                         DropdownMenuItem(
-                            text = { Text("Download Offline") },
-                            leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                            text = { Text("View Artist") },
+                            leadingIcon = { Icon(Icons.Rounded.Person, contentDescription = null) },
                             onClick = {
                                 menuExpanded = false
-                                onDownloadClick()
+                                onViewArtist()
                             }
                         )
+                    }
+                    if (onAddToPlaylist != null) {
+                        DropdownMenuItem(
+                            text = { Text("Add to Playlist") },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onAddToPlaylist()
+                            }
+                        )
+                    }
+                    if (track.sourceType != AudioSourceType.LOCAL) {
+                        if (downloadEntry?.status == DownloadStatus.COMPLETED && onRemoveDownloadClick != null) {
+                            DropdownMenuItem(
+                                text = { Text("Remove Download") },
+                                leadingIcon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRemoveDownloadClick()
+                                }
+                            )
+                        } else if (onDownloadClick != null) {
+                            DropdownMenuItem(
+                                text = { Text("Download Offline") },
+                                leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onDownloadClick()
+                                }
+                            )
+                        }
                     }
                 }
             }

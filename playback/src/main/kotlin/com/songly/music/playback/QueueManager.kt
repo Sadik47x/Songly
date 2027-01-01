@@ -70,7 +70,15 @@ class QueueManager @Inject constructor() {
         }
         val insertAt = (curr.currentIndex + 1).coerceIn(0, curr.tracks.size)
         val updated = curr.tracks.toMutableList().apply { add(insertAt, track) }
-        originalOrder = originalOrder + track
+        val currTrack = curr.currentTrack
+        val origMutable = originalOrder.toMutableList()
+        val origAnchor = currTrack?.let { ct -> origMutable.indexOfFirst { it.id == ct.id } } ?: -1
+        if (origAnchor >= 0) {
+            origMutable.add((origAnchor + 1).coerceIn(0, origMutable.size), track)
+        } else {
+            origMutable.add(track)
+        }
+        originalOrder = origMutable
         _state.value = curr.copy(tracks = updated)
     }
 

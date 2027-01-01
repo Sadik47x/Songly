@@ -259,6 +259,7 @@ class PlaybackCoordinator @Inject constructor(
             }.onSuccess { mediaController ->
                 controller = mediaController
                 mediaController.addListener(playerListener)
+                applyRepeatModeToController(mediaController, queueManager.state.value.repeatMode)
                 syncFromPlayer(mediaController)
                 updateTickerState()
                 pendingPlaybackAction?.invoke()
@@ -399,6 +400,24 @@ class PlaybackCoordinator @Inject constructor(
         val mc = controller ?: return
         val insertIdx = (mc.currentMediaItemIndex + 1).coerceIn(0, mc.mediaItemCount)
         mc.addMediaItem(insertIdx, MediaItemMapper.toMediaItem(track))
+        syncQueueSnapshot()
+        recordUserMutation(queueChanged = true)
+    }
+
+    fun enqueueToEnd(track: Track) {
+        if (isGuestControlLocked) return
+        val wasEmpty = queueManager.state.value.tracks.isEmpty()
+        if (wasEmpty) {
+            playQueue(listOf(track), 0)
+            return
+        }
+        val added = queueManager.appendTracks(listOf(track))
+        if (added.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            runCatching { trackDao.upsert(track.toEntity()) }
+        }
+        val mc = controller ?: return
+        mc.addMediaItem(MediaItemMapper.toMediaItem(track))
         syncQueueSnapshot()
         recordUserMutation(queueChanged = true)
     }
@@ -781,9 +800,37 @@ class PlaybackCoordinator @Inject constructor(
         if (isGuestControlLocked) return
         val enabled = queueManager.toggleShuffle()
         val qState = queueManager.state.value
-        val currentPos = controller?.currentPosition ?: 0L
-        val wasPlaying = controller?.isPlaying ?: false
-        applyQueueToController(qState.tracks, qState.currentIndex, wasPlaying, currentPos)
+        val activeTrack = qState.currentTrack
+        val mc = controller
+        val currentMcIdx = mc?.currentMediaItemIndex ?: -1
+        val currentMediaId = if (mc != null && mc.isConnected && currentMcIdx in 0 until mc.mediaItemCount) {
+            mc.getMediaItemAt(currentMcIdx).mediaId
+        } else {
+            null
+        }
+        if (mc != null && mc.isConnected && activeTrack != null && currentMediaId == activeTrack.id) {
+            // In-place queue reorder around the currently playing item so audio never restarts/stutters.
+            if (mc.mediaItemCount > currentMcIdx + 1) {
+                mc.removeMediaItems(currentMcIdx + 1, mc.mediaItemCount)
+            }
+            if (currentMcIdx > 0) {
+                mc.removeMediaItems(0, currentMcIdx)
+            }
+            if (qState.currentIndex > 0) {
+                mc.addMediaItems(0, qState.tracks.subList(0, qState.currentIndex).map(MediaItemMapper::toMediaItem))
+            }
+            if (qState.currentIndex < qState.tracks.lastIndex) {
+                mc.addMediaItems(
+                    mc.mediaItemCount,
+                    qState.tracks.subList(qState.currentIndex + 1, qState.tracks.size).map(MediaItemMapper::toMediaItem)
+                )
+            }
+            syncQueueSnapshot()
+        } else {
+            val currentPos = mc?.currentPosition ?: 0L
+            val wasPlaying = mc?.isPlaying ?: false
+            applyQueueToController(qState.tracks, qState.currentIndex, wasPlaying, currentPos)
+        }
         _uiState.update { it.copy(shuffleEnabled = enabled) }
         recordUserMutation(queueChanged = true)
     }
@@ -791,16 +838,23 @@ class PlaybackCoordinator @Inject constructor(
     fun cycleRepeat() {
         if (isGuestControlLocked) return
         val mode = queueManager.cycleRepeat()
-        controller?.repeatMode = when (mode) {
-            RepeatMode.OFF -> Player.REPEAT_MODE_OFF
-            RepeatMode.ALL -> Player.REPEAT_MODE_ALL
-            RepeatMode.ONE -> Player.REPEAT_MODE_ONE
-        }
+        controller?.let { mc -> applyRepeatModeToController(mc, mode) }
         _uiState.update { it.copy(repeatMode = mode) }
         if (mode == RepeatMode.OFF) {
             controller?.let { mc ->
                 maybeExtendInfiniteRadio(queueManager.state.value.tracks, mc.currentMediaItemIndex)
             }
+        }
+    }
+
+    private fun applyRepeatModeToController(mc: Player, mode: RepeatMode) {
+        val target = when (mode) {
+            RepeatMode.OFF -> Player.REPEAT_MODE_OFF
+            RepeatMode.ALL -> Player.REPEAT_MODE_ALL
+            RepeatMode.ONE -> Player.REPEAT_MODE_ONE
+        }
+        if (mc.repeatMode != target) {
+            mc.repeatMode = target
         }
     }
 
@@ -852,6 +906,7 @@ class PlaybackCoordinator @Inject constructor(
             return
         }
         mc.playbackParameters = basePlaybackParameters()
+        applyRepeatModeToController(mc, queueManager.state.value.repeatMode)
         val items = tracks.map(MediaItemMapper::toMediaItem)
         mc.setMediaItems(items, startIndex.coerceAtLeast(0), startPositionMs)
         mc.prepare()

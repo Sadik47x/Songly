@@ -1,5 +1,7 @@
 package com.songly.music.source.api
 
+import com.songly.music.core.model.ArtistProfile
+import com.songly.music.core.model.ArtistSearchMatch
 import com.songly.music.core.model.AudioSourceType
 import com.songly.music.core.model.HomeSection
 import com.songly.music.core.model.StreamInfo
@@ -12,6 +14,7 @@ data class SearchSuggestionsBundle(
 
 data class SmartSearchOutput(
     val tracks: List<Track> = emptyList(),
+    val artists: List<ArtistSearchMatch> = emptyList(),
     val didYouMeanQuery: String? = null
 )
 
@@ -25,9 +28,17 @@ interface MusicSource {
     /** Search tracks matching [query]. */
     suspend fun searchTracks(query: String, limit: Int = 25): Result<List<Track>>
 
-    /** Rich search returning tracks plus optional spell correction hints. */
+    /** Rich search returning tracks, matched artists, and optional spell correction hints. */
     suspend fun searchTracksSmart(query: String, limit: Int = 25): Result<SmartSearchOutput> =
         searchTracks(query, limit).map { SmartSearchOutput(tracks = it) }
+
+    /** Fetch artist profile page (top songs, albums/singles, similar artists) by name or browseId. */
+    suspend fun getArtistProfile(artistNameOrBrowseId: String): Result<ArtistProfile?> =
+        Result.success(null)
+
+    /** Expand an album, EP, or playlist browseId into playable tracks. */
+    suspend fun getCollectionTracks(browseId: String, limit: Int = 40): Result<List<Track>> =
+        Result.success(emptyList())
 
     /** Fetch home / discovery shelves for this source. */
     suspend fun getHomeSections(): Result<List<HomeSection>> = Result.success(emptyList())

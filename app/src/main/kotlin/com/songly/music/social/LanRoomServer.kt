@@ -34,7 +34,8 @@ class LanRoomServer(
     private val onRemoteHandoff: (SyncEnvelope) -> Unit,
     private val onChatOrReaction: (SyncEnvelope) -> Unit,
     private val onMembersChanged: (List<String>) -> Unit,
-    private val onClientControl: (SyncEnvelope) -> Unit = {}
+    private val onClientControl: (SyncEnvelope) -> Unit = {},
+    private val onActiveLanPeersChanged: (Int) -> Unit = {}
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -62,11 +63,13 @@ class LanRoomServer(
     }
 
     fun broadcast(envelope: SyncEnvelope) {
-        val text = SyncJson.encode(envelope)
+        val sealedText by lazy { SyncJson.encodeSealed(envelope, pairingPin) }
+        val plainText by lazy { SyncJson.encode(envelope) }
         val dead = mutableListOf<ClientPeer>()
         for (peer in peers) {
             if (peer.authenticated) {
-                val ok = runCatching { peer.sendTextFrame(text) }.isSuccess
+                val frame = if (peer.prefersSealed) sealedText else plainText
+                val ok = runCatching { peer.sendTextFrame(frame) }.isSuccess
                 if (!ok) dead += peer
             }
         }
@@ -231,13 +234,21 @@ class LanRoomServer(
         }
     }
 
+    private fun encodeForPeer(peer: ClientPeer, env: SyncEnvelope): String =
+        if (peer.prefersSealed) SyncJson.encodeSealed(env, pairingPin) else SyncJson.encode(env)
+
     private fun handleIncomingMessage(peer: ClientPeer, raw: String) {
-        val env = SyncJson.decodeOrNull(raw) ?: return
+        val isSealedFrame = raw.startsWith("ENC1:")
+        if (isSealedFrame) peer.prefersSealed = true
+        val env = SyncJson.decodeSealedOrNull(raw, pairingPin)
+            ?: SyncJson.decodeOrNull(raw)
+            ?: return
         when (env.type) {
             "JOIN" -> {
                 if (env.pin.trim() != pairingPin) {
                     peer.sendTextFrame(
-                        SyncJson.encode(
+                        encodeForPeer(
+                            peer,
                             SyncEnvelope(
                                 type = "WELCOME",
                                 accepted = false,
@@ -255,7 +266,8 @@ class LanRoomServer(
 
                 val snapshot = hostStateProvider()
                 peer.sendTextFrame(
-                    SyncJson.encode(
+                    encodeForPeer(
+                        peer,
                         snapshot.copy(
                             type = "WELCOME",
                             roomCode = roomCode,
@@ -271,7 +283,8 @@ class LanRoomServer(
             }
             "PING" -> {
                 peer.sendTextFrame(
-                    SyncJson.encode(
+                    encodeForPeer(
+                        peer,
                         SyncEnvelope(
                             type = "PONG",
                             clientSentMs = env.clientSentMs,
@@ -280,7 +293,7 @@ class LanRoomServer(
                     )
                 )
             }
-            "CLIENT_CONTROL" -> {
+            "CLIENT_CONTROL", "QUEUE_SUGGEST" -> {
                 if (!peer.authenticated) return
                 onClientControl(env)
             }
@@ -302,6 +315,8 @@ class LanRoomServer(
     }
 
     private fun notifyMemberList() {
+        val authCount = peers.count { it.authenticated }
+        onActiveLanPeersChanged(authCount)
         val members = memberNames()
         onMembersChanged(members)
         broadcast(
@@ -351,6 +366,7 @@ class LanRoomServer(
         private val output: OutputStream
     ) {
         @Volatile var authenticated: Boolean = false
+        @Volatile var prefersSealed: Boolean = false
         @Volatile var displayName: String = "Guest"
         @Volatile var senderId: String = ""
         @Volatile var handle: String = ""
@@ -406,14 +422,27 @@ class LanRoomServer(
             return java.util.Base64.getEncoder().encodeToString(digest)
         }
 
-        fun findLanIpv4Address(): String? = runCatching {
+        fun findLanIpv4Address(): String? = findAllLanIpv4Addresses().firstOrNull()
+
+        fun findAllLanIpv4Addresses(): List<String> = runCatching {
             NetworkInterface.getNetworkInterfaces()?.toList()
                 ?.filter { it.isUp && !it.isLoopback && !it.isVirtual }
-                ?.flatMap { it.inetAddresses.toList() }
-                ?.firstOrNull { addr ->
-                    addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress
+                ?.flatMap { iface ->
+                    val name = iface.name.lowercase()
+                    val priority = when {
+                        name.startsWith("ap") || name.startsWith("swlan") -> 0
+                        name.startsWith("wlan") -> 1
+                        else -> 2
+                    }
+                    iface.inetAddresses.toList()
+                        .filterIsInstance<Inet4Address>()
+                        .filter { !it.isLoopbackAddress && it.isSiteLocalAddress }
+                        .map { addr -> priority to addr.hostAddress }
                 }
-                ?.hostAddress
-        }.getOrNull()
+                ?.sortedWith(compareBy<Pair<Int, String?>> { it.first }.thenByDescending { it.second?.startsWith("192.168.") == true })
+                ?.mapNotNull { it.second }
+                ?.distinct()
+                .orEmpty()
+        }.getOrDefault(emptyList())
     }
 }

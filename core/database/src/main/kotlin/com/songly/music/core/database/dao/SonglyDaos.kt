@@ -170,6 +170,18 @@ interface StatsDao {
         """
     )
     fun observeTopPlayedTracks(limit: Int = 20): Flow<List<TrackEntity>>
+
+    @Query(
+        """
+        SELECT t.* FROM tracks t
+        INNER JOIN play_events pe ON pe.trackId = t.id
+        WHERE pe.playedAtMs >= :sinceMs
+        GROUP BY t.id
+        ORDER BY COUNT(pe.eventId) DESC, SUM(pe.listenedMs) DESC
+        LIMIT :limit
+        """
+    )
+    fun observeOnRepeatSince(sinceMs: Long, limit: Int = 20): Flow<List<TrackEntity>>
 }
 
 @Dao

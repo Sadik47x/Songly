@@ -92,6 +92,7 @@ import com.songly.music.social.SocialNotificationManager
 import com.songly.music.social.SocialSyncCoordinator
 import com.songly.music.social.SyncRole
 import com.songly.music.ui.components.SonglyAboutModal
+import com.songly.music.ui.screens.ArtistProfileScreen
 import com.songly.music.ui.screens.AudioLabScreen
 import com.songly.music.ui.screens.FlowScreen
 import com.songly.music.ui.screens.FullPlayerSheet
@@ -102,6 +103,7 @@ import com.songly.music.ui.screens.SettingsScreen
 import com.songly.music.ui.screens.SmartDjScreen
 import com.songly.music.ui.screens.SocialSyncScreen
 import com.songly.music.ui.screens.WrappedScreen
+import com.songly.music.ui.viewmodel.ArtistViewModel
 import com.songly.music.ui.viewmodel.AudioLabViewModel
 import com.songly.music.ui.viewmodel.HomeViewModel
 import com.songly.music.ui.viewmodel.LibraryViewModel
@@ -127,6 +129,7 @@ private const val ROUTE_AUDIO_LAB = "audio_lab"
 private const val ROUTE_SMART_DJ = "smart_dj"
 private const val ROUTE_WRAPPED = "wrapped"
 private const val ROUTE_SOCIAL = "social"
+private const val ROUTE_ARTIST = "artist/{query}/{browseId}"
 
 private data class PendingSocialLaunch(
     val action: String,
@@ -360,7 +363,23 @@ private fun SonglyRoot(
         currentRoute != ROUTE_AUDIO_LAB &&
         currentRoute != ROUTE_SMART_DJ &&
         currentRoute != ROUTE_WRAPPED &&
-        currentRoute != ROUTE_SOCIAL
+        currentRoute != ROUTE_SOCIAL &&
+        currentRoute != ROUTE_ARTIST
+
+    val navigateToArtist: (String, String) -> Unit = { artistName, browseId ->
+        val cleanName = artistName.split(",", "&", "feat.", "ft.", ignoreCase = true)
+            .first()
+            .trim()
+            .ifBlank { artistName.trim() }
+        if (cleanName.isNotBlank() || browseId.isNotBlank()) {
+            playerExpanded = false
+            val qEnc = Uri.encode(cleanName.ifBlank { "_" })
+            val bEnc = Uri.encode(browseId.ifBlank { "_" })
+            navController.navigate("artist/$qEnc/$bEnc") {
+                launchSingleTop = true
+            }
+        }
+    }
 
     val contentBottomPadding = PaddingValues(
         bottom = when {
@@ -437,6 +456,7 @@ private fun SonglyRoot(
                         onSubmitSearch = searchVm::onSubmitQuery,
                         onClearRecent = searchVm::clearHistory,
                         onFilterSelect = searchVm::onFilterSelected,
+                        onOpenArtist = navigateToArtist,
                         onPlayRadio = { track ->
                             guardPartyPlaybackLock {
                                 searchVm.recordCurrentQuery()
@@ -444,6 +464,7 @@ private fun SonglyRoot(
                             }
                         },
                         onPlayNext = { track -> guardPartyPlaybackLock { playbackVm.playNext(track) } },
+                        onToggleLike = playbackVm::toggleLikeTrack,
                         onAddToPlaylist = { playlistTargetTrack = it },
                         onDownloadTrack = playbackVm::downloadTrack,
                         onRemoveDownload = playbackVm::removeDownload
@@ -468,6 +489,8 @@ private fun SonglyRoot(
                         observePlaylistTracks = libraryVm::observePlaylistTracks,
                         onPlayQueue = { tracks, idx -> guardPartyPlaybackLock { playbackVm.playQueue(tracks, idx) } },
                         onPlayNext = { track -> guardPartyPlaybackLock { playbackVm.playNext(track) } },
+                        onToggleLike = playbackVm::toggleLikeTrack,
+                        onOpenArtist = navigateToArtist,
                         onAddToPlaylist = { playlistTargetTrack = it },
                         onDownloadTrack = playbackVm::downloadTrack,
                         onRemoveDownload = libraryVm::removeOfflineTrack,
@@ -576,6 +599,8 @@ private fun SonglyRoot(
                         onPlayQueue = { tracks, idx -> guardPartyPlaybackLock { playbackVm.playQueue(tracks, idx) } },
                         onPlayRadio = { track -> guardPartyPlaybackLock { playbackVm.playRadio(track) } },
                         onPlayNext = { track -> guardPartyPlaybackLock { playbackVm.playNext(track) } },
+                        onToggleLike = playbackVm::toggleLikeTrack,
+                        onOpenArtist = navigateToArtist,
                         onAddToPlaylist = { playlistTargetTrack = it },
                         onExcludeTrack = smartDjVm::excludeTrack,
                         onUnexclude = smartDjVm::unexclude,
@@ -609,6 +634,11 @@ private fun SonglyRoot(
                         onSetNotificationsEnabled = socialVm::setNotificationsEnabled,
                         onSetRequireEntryApproval = socialVm::setRequireEntryApproval,
                         onSetAllowParticipantControl = socialVm::setAllowParticipantControl,
+                        onSetAllowGuestQueueSuggestions = socialVm::setAllowGuestQueueSuggestions,
+                        onSearchTracksForPartyQueue = socialVm::searchTracksForPartyQueue,
+                        onSuggestTrackToParty = socialVm::suggestTrackToParty,
+                        onApproveQueueSuggestion = socialVm::approveQueueSuggestion,
+                        onDeclineQueueSuggestion = socialVm::declineQueueSuggestion,
                         onApproveJoinRequest = socialVm::approveJoinRequest,
                         onDeclineJoinRequest = socialVm::declineJoinRequest,
                         onToggleRoomPlayPause = socialVm::toggleRoomPlayPause,
@@ -630,7 +660,34 @@ private fun SonglyRoot(
                         onSendReaction = socialVm::sendReaction,
                         onSendChat = socialVm::sendChat,
                         onLeaveOrStop = socialVm::leaveOrStop,
-                        onSetPartyAudioOffsetMs = socialVm::setPartyAudioOffsetMs
+                        onSetPartyAudioOffsetMs = socialVm::setPartyAudioOffsetMs,
+                        onOpenFriendBlend = socialVm::openFriendBlend,
+                        onDismissBlendSheet = socialVm::dismissBlendSheet,
+                        onPlayBlendTracks = socialVm::playBlendTracks,
+                        onPlayPartyRoomBlend = socialVm::playPartyRoomBlend
+                    )
+                }
+
+                composable(ROUTE_ARTIST) {
+                    val artistVm: ArtistViewModel = hiltViewModel()
+                    val artistState by artistVm.uiState.collectAsStateWithLifecycle()
+
+                    ArtistProfileScreen(
+                        uiState = artistState,
+                        currentTrackId = playbackState.currentTrack?.id,
+                        downloads = downloads,
+                        bottomPadding = PaddingValues(bottom = 48.dp),
+                        onBack = { navController.popBackStack() },
+                        onOpenAlbum = artistVm::openCollection,
+                        onDismissAlbum = artistVm::dismissCollection,
+                        onOpenArtist = navigateToArtist,
+                        onPlayQueue = { tracks, idx -> guardPartyPlaybackLock { playbackVm.playQueue(tracks, idx) } },
+                        onPlayRadio = { track -> guardPartyPlaybackLock { playbackVm.playRadio(track) } },
+                        onPlayNext = { track -> guardPartyPlaybackLock { playbackVm.playNext(track) } },
+                        onToggleLike = playbackVm::toggleLikeTrack,
+                        onAddToPlaylist = { playlistTargetTrack = it },
+                        onDownloadTrack = playbackVm::downloadTrack,
+                        onRemoveDownload = playbackVm::removeDownload
                     )
                 }
             }
@@ -731,6 +788,7 @@ private fun SonglyRoot(
                     isInParty = socialState.role != SyncRole.NONE,
                     isPartyControlLocked = isPartyHostOnlyLocked,
                     partyHostName = lockedHostLabel,
+                    queueRequesters = socialState.queueRequesters,
                     onInviteFriend = socialVm::inviteFriendToParty,
                     onSendFriendRequest = socialVm::sendFriendRequest,
                     onStartHostPartyForShare = socialVm::startOwnPartyFromCurrent,
@@ -742,7 +800,8 @@ private fun SonglyRoot(
                     },
                     onSetSleepTimerMinutes = playbackVm::setSleepTimerMinutes,
                     onSetSleepAfterCurrentTrack = playbackVm::setSleepAfterCurrentTrack,
-                    onCancelSleepTimer = playbackVm::cancelSleepTimer
+                    onCancelSleepTimer = playbackVm::cancelSleepTimer,
+                    onOpenArtist = navigateToArtist
                 )
             }
 

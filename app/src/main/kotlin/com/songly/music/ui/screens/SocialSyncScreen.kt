@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.CircleShape
@@ -46,6 +47,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AlternateEmail
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -69,6 +71,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Tune
@@ -122,6 +125,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.songly.music.core.model.PlaybackUiState
+import com.songly.music.core.model.Track
 import com.songly.music.core.ui.components.ArtworkCover
 import com.songly.music.core.ui.glass.songlyGlass
 import com.songly.music.social.FriendStatus
@@ -146,6 +150,11 @@ fun SocialSyncScreen(
     onSetNotificationsEnabled: (Boolean) -> Unit,
     onSetRequireEntryApproval: (Boolean) -> Unit,
     onSetAllowParticipantControl: (Boolean) -> Unit,
+    onSetAllowGuestQueueSuggestions: (Boolean) -> Unit = {},
+    onSearchTracksForPartyQueue: suspend (String) -> List<Track> = { emptyList() },
+    onSuggestTrackToParty: (Track) -> Unit = {},
+    onApproveQueueSuggestion: (String, Boolean) -> Unit = { _, _ -> },
+    onDeclineQueueSuggestion: (String) -> Unit = {},
     onApproveJoinRequest: (String) -> Unit,
     onDeclineJoinRequest: (String) -> Unit,
     onToggleRoomPlayPause: () -> Unit,
@@ -167,7 +176,11 @@ fun SocialSyncScreen(
     onSendReaction: (String) -> Unit,
     onSendChat: (String) -> Unit,
     onLeaveOrStop: () -> Unit,
-    onSetPartyAudioOffsetMs: (Int) -> Unit = {}
+    onSetPartyAudioOffsetMs: (Int) -> Unit = {},
+    onOpenFriendBlend: (String) -> Unit = {},
+    onDismissBlendSheet: () -> Unit = {},
+    onPlayBlendTracks: (List<Track>, Int) -> Unit = { _, _ -> },
+    onPlayPartyRoomBlend: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val profile = syncState.profile
@@ -187,6 +200,10 @@ fun SocialSyncScreen(
     var addFriendHandle by remember { mutableStateOf("") }
     var friendSearchQuery by remember { mutableStateOf("") }
     var showFriendsSheet by remember { mutableStateOf(false) }
+    var showSuggestSongSheet by remember { mutableStateOf(false) }
+    var suggestQuery by remember { mutableStateOf("") }
+    var suggestResults by remember { mutableStateOf<List<Track>>(emptyList()) }
+    var isSearchingSuggest by remember { mutableStateOf(false) }
     var showAudioOffsetControls by remember { mutableStateOf(false) }
     var pinInput by remember { mutableStateOf("") }
     var chatDraft by remember { mutableStateOf("") }
@@ -791,6 +808,27 @@ fun SocialSyncScreen(
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
+                                            text = "Guests Can Add to Queue",
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                                        )
+                                        Text(
+                                            text = "Friends can suggest tracks up next even when playback is locked",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Switch(
+                                        checked = syncState.allowGuestQueueSuggestions,
+                                        onCheckedChange = onSetAllowGuestQueueSuggestions
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
                                             text = "Review Unknown PIN Entries",
                                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                                         )
@@ -840,6 +878,126 @@ fun SocialSyncScreen(
                             Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Share PIN")
+                        }
+                    }
+
+                    if (syncState.role == SyncRole.HOST && syncState.pendingQueueSuggestions.isNotEmpty()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "GUEST SONG SUGGESTIONS (${syncState.pendingQueueSuggestions.size})",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                syncState.pendingQueueSuggestions.forEach { sugg ->
+                                    val who = sugg.senderHandle.takeIf { it.isNotBlank() }?.let { "@$it" } ?: sugg.senderName
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(Color.Black.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
+                                            .padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            ArtworkCover(
+                                                artworkUrl = sugg.track.artworkUrl,
+                                                contentDescription = sugg.track.title,
+                                                modifier = Modifier.size(40.dp),
+                                                cornerRadius = 8.dp
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = sugg.track.title,
+                                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = "${sugg.track.artist} · from $who",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Button(
+                                                onClick = { onApproveQueueSuggestion(sugg.id, true) },
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Text("Play Next", maxLines = 1)
+                                            }
+                                            FilledTonalButton(
+                                                onClick = { onApproveQueueSuggestion(sugg.id, false) },
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Text("Add Queue", maxLines = 1)
+                                            }
+                                            IconButton(onClick = { onDeclineQueueSuggestion(sugg.id) }) {
+                                                Icon(Icons.Rounded.Close, contentDescription = "Decline suggestion")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (syncState.role == SyncRole.HOST || syncState.allowParticipantControl || syncState.allowGuestQueueSuggestions) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilledTonalButton(
+                                onClick = {
+                                    suggestQuery = ""
+                                    suggestResults = emptyList()
+                                    showSuggestSongSheet = true
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.MusicNote, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = if (syncState.role == SyncRole.HOST || syncState.allowParticipantControl) {
+                                        "Add Song"
+                                    } else {
+                                        "Suggest Song"
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = onPlayPartyRoomBlend,
+                                enabled = !syncState.isGeneratingBlend,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                if (syncState.isGeneratingBlend) {
+                                    CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                                }
+                                Spacer(Modifier.width(6.dp))
+                                val pctSuffix = syncState.roomBlendPreview?.let { " · ${it.matchPercent}%" }.orEmpty()
+                                Text(
+                                    text = "Room Blend$pctSuffix",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
 
@@ -956,11 +1114,30 @@ fun SocialSyncScreen(
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
-                                                Text(
-                                                    text = "@${friend.handle}",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
+                                                val inlineBlend = syncState.friendBlendMap[normHandle]
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "@${friend.handle}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                    if (inlineBlend != null) {
+                                                        Surface(
+                                                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                                                            shape = RoundedCornerShape(8.dp)
+                                                        ) {
+                                                            Text(
+                                                                text = "${inlineBlend.matchPercent}% Blend",
+                                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                                color = MaterialTheme.colorScheme.primary,
+                                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                }
                                             }
                                             when {
                                                 inRoom -> Surface(
@@ -1790,6 +1967,19 @@ fun SocialSyncScreen(
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     if (friend.status == FriendStatus.ACCEPTED) {
+                                        val blendPreview = syncState.friendBlendMap[friend.handle.lowercase()]
+                                        if (blendPreview != null) {
+                                            IconButton(
+                                                onClick = { onOpenFriendBlend(friend.handle) },
+                                                enabled = !syncState.isGeneratingBlend
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.AutoAwesome,
+                                                    contentDescription = "Open ${blendPreview.matchPercent}% Blend",
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                        }
                                         when {
                                             inRoom -> Surface(
                                                 color = Color(0xFF10B981).copy(alpha = 0.16f),
@@ -1964,6 +2154,19 @@ fun SocialSyncScreen(
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     if (friend.status == FriendStatus.ACCEPTED) {
+                                        val blendPreview = syncState.friendBlendMap[friend.handle.lowercase()]
+                                        if (blendPreview != null) {
+                                            IconButton(
+                                                onClick = { onOpenFriendBlend(friend.handle) },
+                                                enabled = !syncState.isGeneratingBlend
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.AutoAwesome,
+                                                    contentDescription = "Open ${blendPreview.matchPercent}% Blend",
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                        }
                                         when {
                                             inRoom -> Surface(
                                                 color = Color(0xFF10B981).copy(alpha = 0.16f),
@@ -1997,6 +2200,116 @@ fun SocialSyncScreen(
                     }
                 }
                 Spacer(Modifier.height(10.dp))
+            }
+        }
+    }
+
+    if (showSuggestSongSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showSuggestSongSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = Color(0xFF14141D),
+            contentColor = Color.White
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 26.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = if (syncState.role == SyncRole.HOST || syncState.allowParticipantControl) {
+                        "Add Song to Party Queue"
+                    } else {
+                        "Suggest Song for Party Queue"
+                    },
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = suggestQuery,
+                        onValueChange = { suggestQuery = it },
+                        placeholder = { Text("Search song title or artist…") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = {
+                            val q = suggestQuery.trim()
+                            if (q.length >= 2) {
+                                isSearchingSuggest = true
+                                uiScope.launch {
+                                    suggestResults = onSearchTracksForPartyQueue(q)
+                                    isSearchingSuggest = false
+                                }
+                            }
+                        },
+                        enabled = !isSearchingSuggest && suggestQuery.trim().length >= 2
+                    ) {
+                        if (isSearchingSuggest) {
+                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp), color = Color.White)
+                        } else {
+                            Icon(Icons.Rounded.Search, contentDescription = "Search")
+                        }
+                    }
+                }
+                if (suggestResults.isNotEmpty()) {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(suggestResults, key = { it.id }) { cand ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color.White.copy(alpha = 0.06f), RoundedCornerShape(14.dp))
+                                    .padding(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                ArtworkCover(
+                                    artworkUrl = cand.artworkUrl,
+                                    contentDescription = cand.title,
+                                    modifier = Modifier.size(44.dp),
+                                    cornerRadius = 10.dp
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = cand.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = cand.artist,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                FilledTonalButton(
+                                    onClick = {
+                                        onSuggestTrackToParty(cand)
+                                        showSuggestSongSheet = false
+                                    }
+                                ) {
+                                    Text(
+                                        if (syncState.role == SyncRole.HOST || syncState.allowParticipantControl) "Add"
+                                        else "Suggest"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2085,5 +2398,136 @@ fun SocialSyncScreen(
                 }
             }
         )
+    }
+
+    syncState.activeBlendSheet?.let { blend ->
+        ModalBottomSheet(
+            onDismissRequest = onDismissBlendSheet,
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = Color(0xFF14141D),
+            contentColor = Color.White
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = blend.title,
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = blend.subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text(
+                            text = "${blend.matchPercent}% Match",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+
+                if (blend.sharedArtists.isNotEmpty()) {
+                    Text(
+                        text = "Shared favorites: ${blend.sharedArtists.take(4).joinToString(", ")}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color(0xFF34D399)
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = { onPlayBlendTracks(blend.tracks, 0) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Play Blend")
+                    }
+                    FilledTonalButton(
+                        onClick = { onPlayBlendTracks(blend.tracks.shuffled(), 0) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Shuffle")
+                    }
+                }
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    itemsIndexed(blend.tracks, key = { idx, t -> "blend_${idx}_${t.id}" }) { idx, track ->
+                        val sourceLabel = blend.sourceTagsByTrackId[track.id]
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.White.copy(alpha = 0.05f))
+                                .clickable { onPlayBlendTracks(blend.tracks, idx) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            ArtworkCover(
+                                artworkUrl = track.artworkUrl,
+                                contentDescription = track.title,
+                                modifier = Modifier.size(44.dp),
+                                cornerRadius = 10.dp
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = track.title,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = track.artist,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (!sourceLabel.isNullOrBlank()) {
+                                Surface(
+                                    color = if (sourceLabel == "Both Love") Color(0xFF10B981).copy(alpha = 0.18f) else Color.White.copy(alpha = 0.1f),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text(
+                                        text = sourceLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (sourceLabel == "Both Love") Color(0xFF34D399) else Color.White.copy(alpha = 0.8f),
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

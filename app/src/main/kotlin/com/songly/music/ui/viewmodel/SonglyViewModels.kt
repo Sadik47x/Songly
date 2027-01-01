@@ -1,5 +1,7 @@
 package com.songly.music.ui.viewmodel
 
+import android.content.Context
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.songly.music.ai.LocalTasteEngine
@@ -17,6 +19,9 @@ import com.songly.music.core.database.entity.PlaylistTrackCrossRef
 import com.songly.music.core.database.entity.toDomain
 import com.songly.music.core.database.entity.toEntity
 import com.songly.music.core.model.AddonEndpoint
+import com.songly.music.core.model.ArtistCollectionItem
+import com.songly.music.core.model.ArtistProfile
+import com.songly.music.core.model.ArtistSearchMatch
 import com.songly.music.core.model.AudioQualityTier
 import com.songly.music.core.model.AudioSourceType
 import com.songly.music.core.model.ChartRegions
@@ -55,7 +60,10 @@ import com.songly.music.source.extra.NavidromeSource
 import com.songly.music.source.extra.TrackMatcher
 import com.songly.music.source.local.LocalMediaScanner
 import com.songly.music.source.local.LocalMusicSource
+import com.songly.music.ui.screens.ArtistUiState
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import java.net.URLDecoder
 import java.util.UUID
 import javax.inject.Inject
 import kotlinx.coroutines.FlowPreview
@@ -333,8 +341,12 @@ class HomeViewModel @Inject constructor(
     private val sourceRegistry: SourceRegistry,
     private val statsDao: StatsDao,
     private val trackDao: TrackDao,
-    private val prefs: UserPreferencesRepository
+    private val prefs: UserPreferencesRepository,
+    @ApplicationContext private val appContext: Context
 ) : ViewModel() {
+
+    private val rotationPrefs = appContext.getSharedPreferences("songly_home_rotation", Context.MODE_PRIVATE)
+    private val launchSeed = kotlin.random.Random.nextInt(1, 100_000)
 
     private val _homeSections = MutableStateFlow<List<HomeSection>>(emptyList())
     private val _selectedMood = MutableStateFlow(HomeMood.FOR_YOU)
@@ -363,6 +375,11 @@ class HomeViewModel @Inject constructor(
         .map { it.preferredChartCountry }
         .distinctUntilChanged()
 
+    private val onRepeatFlow = statsDao.observeOnRepeatSince(
+        sinceMs = System.currentTimeMillis() - 30L * 24L * 3600_000L,
+        limit = 20
+    )
+
     val uiState: StateFlow<HomeUiState> = combine(
         _isLoading,
         _homeSections,
@@ -373,7 +390,8 @@ class HomeViewModel @Inject constructor(
         _isMoodLoading,
         _moodTracks,
         countryPrefFlow,
-        _isChartsRefreshing
+        _isChartsRefreshing,
+        onRepeatFlow
     ) { values ->
         val loading = values[0] as Boolean
         @Suppress("UNCHECKED_CAST")
@@ -389,13 +407,33 @@ class HomeViewModel @Inject constructor(
         val moodTracks = values[7] as List<Track>
         val savedCountry = values[8] as String
         val chartsRefreshing = values[9] as Boolean
+        @Suppress("UNCHECKED_CAST")
+        val onRepeatTracks = (values[10] as List<com.songly.music.core.database.entity.TrackEntity>)
+            .map { RadioTrackFilter.cleanTrackMetadata(it.toDomain()) }
+            .distinctBy { it.normalizedKey }
         val effectiveCountry = ChartRegions.resolveEffectiveCode(
             savedCountry,
             java.util.Locale.getDefault().country
         )
 
-        val cleanedSections = onlineSections.map { sec ->
+        val rawCleaned = onlineSections.map { sec ->
             sec.copy(tracks = sec.tracks.map(RadioTrackFilter::cleanTrackMetadata))
+        }
+        val cleanedSections = if (onRepeatTracks.size >= 3) {
+            val onRepeatSection = HomeSection(
+                id = "local_on_repeat",
+                title = "On Repeat",
+                subtitle = "Your top songs from the last 30 days",
+                tracks = onRepeatTracks
+            )
+            val featuredIdx = rawCleaned.indexOfFirst { it.id == "curated_featured_for_you" }
+            if (featuredIdx >= 0) {
+                rawCleaned.toMutableList().apply { add(featuredIdx + 1, onRepeatSection) }
+            } else {
+                rawCleaned + onRepeatSection
+            }
+        } else {
+            rawCleaned
         }
         val allTracks = (recent + cleanedSections.flatMap { it.tracks } + saved)
             .distinctBy { it.normalizedKey }
@@ -524,6 +562,7 @@ class HomeViewModel @Inject constructor(
         lastRefreshAtMs = System.currentTimeMillis()
         val cal = java.util.Calendar.getInstance()
         val activeSeed = refreshSeed +
+            launchSeed +
             cal.get(java.util.Calendar.DAY_OF_YEAR) +
             (cal.get(java.util.Calendar.HOUR_OF_DAY) / 3)
 
@@ -542,6 +581,7 @@ class HomeViewModel @Inject constructor(
                 .filterNot { it.id == "curated_featured_for_you" }
 
             val forYouDeferred = async { fetchPersonalizedForYouSection(effectiveCountry) }
+            val dailyMixesDeferred = async { fetchDailyMixSections(effectiveCountry, activeSeed) }
             val curatedDeferreds = curatedSpecs.map { spec ->
                 async { fetchCuratedSection(spec, activeSeed) }
             }
@@ -568,8 +608,10 @@ class HomeViewModel @Inject constructor(
             }
 
             val forYouSection = forYouDeferred.await()
+            val dailyMixes = dailyMixesDeferred.await()
             val curatedSections = buildList {
                 forYouSection?.let(::add)
+                addAll(dailyMixes)
                 addAll(curatedDeferreds.mapNotNull { it.await() })
             }
             latestCuratedSections = curatedSections
@@ -717,91 +759,275 @@ class HomeViewModel @Inject constructor(
     private suspend fun fetchPersonalizedForYouSection(effectiveCountry: String): HomeSection? {
         val excludedKeys = runCatching { statsDao.observeExcludedKeys().first().toSet() }.getOrDefault(emptySet())
         val topPlayed = runCatching {
-            statsDao.observeTopPlayedTracks(8).first().map { it.toDomain() }
+            statsDao.observeTopPlayedTracks(60).first().map { it.toDomain() }
         }.getOrDefault(emptyList())
         val liked = runCatching {
-            trackDao.observeLiked().first().take(8).map { it.toDomain() }
+            trackDao.observeLiked().first().take(60).map { it.toDomain() }
         }.getOrDefault(emptyList())
         val recent = runCatching {
-            statsDao.observeRecentlyPlayed(10).first().map { it.toDomain() }
+            statsDao.observeRecentlyPlayed(60).first().map { it.toDomain() }
         }.getOrDefault(emptyList())
+        val onRepeat30d = runCatching {
+            statsDao.observeOnRepeatSince(System.currentTimeMillis() - 30L * 24L * 3600_000L, 40)
+                .first()
+                .map { it.toDomain() }
+        }.getOrDefault(emptyList())
+        val statTrackIds = runCatching {
+            statsDao.observeAllStats().first().map { it.trackId }.toSet()
+        }.getOrDefault(emptySet())
 
-        val rawSeeds = (topPlayed + liked + recent)
+        val heardPool = (topPlayed + liked + recent + onRepeat30d)
             .map(RadioTrackFilter::cleanTrackMetadata)
+        val alreadyHeardKeys = heardPool.map { it.normalizedKey }.toSet() + excludedKeys
+        val alreadyHeardIds = heardPool.map { it.id }.toSet() + statTrackIds
+
+        val previousRing = rotationPrefs.getString("featured_ring_csv", "")
+            .orEmpty()
+            .split('\n')
+            .filter { it.isNotBlank() }
+        val previousRingSet = previousRing.toSet()
+
+        val seedRng = kotlin.random.Random(launchSeed + refreshSeed * 997)
+        val rawSeeds = heardPool
             .filter { it.title.isNotBlank() && it.normalizedKey !in excludedKeys }
             .distinctBy { it.normalizedKey }
 
+        fun isFreshUnheard(track: Track): Boolean {
+            return track.normalizedKey !in alreadyHeardKeys && track.id !in alreadyHeardIds
+        }
+
         if (rawSeeds.isNotEmpty()) {
             latestPersonalizedIsHistoryDriven = true
-            val primarySeed = rawSeeds.first()
-            val topArtists = rawSeeds
+            val distinctArtistSeeds = rawSeeds
+                .distinctBy { TrackMatcher.normalizeArtist(it.artist) }
+                .ifEmpty { rawSeeds }
+                .shuffled(seedRng)
+
+            val seed1 = distinctArtistSeeds.firstOrNull() ?: rawSeeds.first()
+            val seed2 = distinctArtistSeeds.getOrNull(1)
+            val seedArtists = distinctArtistSeeds
                 .map { TrackMatcher.normalizeArtist(it.artist) }
                 .filter { it.isNotBlank() && !it.equals("unknown artist", true) }
                 .distinct()
-                .take(2)
-            val secondarySeed = rawSeeds.firstOrNull { cand ->
-                TrackMatcher.normalizeArtist(cand.artist) != TrackMatcher.normalizeArtist(primarySeed.artist)
-            }
-            val recentKeys = recent.take(4).map { it.normalizedKey }.toSet()
+                .take(3)
 
             val yt = sourceRegistry.getSource(AudioSourceType.YOUTUBE_MUSIC)
+            val saavn = sourceRegistry.getSource(AudioSourceType.JIOSAAVN)
             val recommendations = kotlinx.coroutines.coroutineScope {
-                val radioPrimary = async {
-                    yt?.getRadioNext(primarySeed, limit = 16)?.getOrNull().orEmpty()
+                val radio1 = async { yt?.getRadioNext(seed1, limit = 24)?.getOrNull().orEmpty() }
+                val radio2 = seed2?.let { s -> async { yt?.getRadioNext(s, limit = 20)?.getOrNull().orEmpty() } }
+                val similarQuery1 = seedArtists.firstOrNull()?.let { artist ->
+                    val suffixes = listOf("similar songs mix", "best new tracks", "related artists hits")
+                    val suffix = suffixes[kotlin.math.abs(launchSeed + refreshSeed) % suffixes.size]
+                    async { yt?.searchTracks("$artist $suffix", limit = 22)?.getOrNull().orEmpty() }
                 }
-                val radioSecond = secondarySeed?.let { s ->
-                    async { yt?.getRadioNext(s, limit = 12)?.getOrNull().orEmpty() }
+                val similarQuery2 = seedArtists.getOrNull(1)?.let { artist ->
+                    async { yt?.searchTracks("$artist hit songs mix", limit = 18)?.getOrNull().orEmpty() }
                 }
-                val artistQuery = if (topArtists.isNotEmpty()) {
-                    async {
-                        yt?.searchTracks("${topArtists.joinToString(" ")} songs", limit = 14)
-                            ?.getOrNull()
-                            .orEmpty()
-                    }
-                } else null
 
-                val combined = buildList {
-                    addAll(radioPrimary.await())
-                    radioSecond?.await()?.let(::addAll)
-                    artistQuery?.await()?.let(::addAll)
+                val ytCombined = buildList {
+                    addAll(radio1.await())
+                    radio2?.await()?.let(::addAll)
+                    similarQuery1?.await()?.let(::addAll)
+                    similarQuery2?.await()?.let(::addAll)
                 }
                     .map(RadioTrackFilter::cleanTrackMetadata)
-                    .filter { it.normalizedKey !in excludedKeys }
+                    .filter(::isFreshUnheard)
                     .distinctBy { it.normalizedKey }
 
-                val freshFirst = combined.filterNot { it.normalizedKey in recentKeys } +
-                    combined.filter { it.normalizedKey in recentKeys }
-                freshFirst.take(18)
+                val supplemented = if (ytCombined.size < 12 && seedArtists.isNotEmpty()) {
+                    val saavnExtra = saavn?.searchTracks("${seedArtists.first()} similar hits", limit = 18)
+                        ?.getOrNull()
+                        .orEmpty()
+                        .map(RadioTrackFilter::cleanTrackMetadata)
+                        .filter(::isFreshUnheard)
+                    (ytCombined + saavnExtra).distinctBy { it.normalizedKey }
+                } else {
+                    ytCombined
+                }
+
+                val unseenSinceLastClose = supplemented.filterNot { it.normalizedKey in previousRingSet }.shuffled(seedRng)
+                val seenBeforeFallback = supplemented.filter { it.normalizedKey in previousRingSet }.shuffled(seedRng)
+                (unseenSinceLastClose + seenBeforeFallback).take(18)
             }
 
             if (recommendations.isNotEmpty()) {
-                val artistLabel = topArtists.joinToString(" & ").ifBlank { primarySeed.title }
+                val updatedRing = (previousRing + recommendations.map { it.normalizedKey })
+                    .distinct()
+                    .takeLast(54)
+                rotationPrefs.edit().putString("featured_ring_csv", updatedRing.joinToString("\n")).apply()
+                val artistLabel = seedArtists.take(2).joinToString(" & ").ifBlank { seed1.title }
                 return HomeSection(
                     id = "curated_featured_for_you",
                     title = "Featured For You",
-                    subtitle = "Based on $artistLabel & your history",
+                    subtitle = "Brand new picks beyond $artistLabel (zero repeats)",
                     tracks = recommendations
                 )
             }
         }
 
         latestPersonalizedIsHistoryDriven = false
-        val introQuery = when (effectiveCountry) {
-            "BD" -> "bangla popular hit songs tahsan arijit singh"
-            "US", "GB", "CA", "AU" -> "popular pop chill hits the weeknd dua lipa"
-            "JP" -> "jpop popular hits yoasobi kenshi yonezu"
-            "KR" -> "kpop popular hits bts newjeans iu"
-            else -> "best hindi punjabi hits mix arijit karan aujla pritam"
+        val regionalVariants = when (effectiveCountry) {
+            "BD" -> listOf(
+                "bangla latest new hit songs tahsan habib wahid",
+                "bengali modern romantic hits minar artcell",
+                "dhallywood trending bangla songs mix"
+            )
+            "US", "GB", "CA", "AU" -> listOf(
+                "fresh global pop chill hits the weeknd billie eilish",
+                "indie pop late night drive hits 2026",
+                "top new english acoustic pop gems"
+            )
+            "JP" -> listOf("jpop fresh hits yoasobi kenshi yonezu", "city pop anime hits mix")
+            "KR" -> listOf("kpop fresh hits newjeans iu", "korean rnb chill hits mix")
+            else -> listOf(
+                "fresh hindi romantic hits arijit pritam new",
+                "new punjabi chill drive hits ap dhillon karan aujla",
+                "fresh bollywood indie acoustic gems"
+            )
         }
-        return fetchCuratedSection(
-            CuratedCategorySpec(
+        val chosenIntroQuery = regionalVariants[kotlin.math.abs(launchSeed + refreshSeed) % regionalVariants.size]
+        val ytRaw = sourceRegistry.getSource(AudioSourceType.YOUTUBE_MUSIC)
+            ?.searchTracks(chosenIntroQuery, limit = 28)
+            ?.getOrNull()
+            .orEmpty()
+        val saavnRaw = if (ytRaw.size < 10) {
+            sourceRegistry.getSource(AudioSourceType.JIOSAAVN)
+                ?.searchTracks(chosenIntroQuery, limit = 20)
+                ?.getOrNull()
+                .orEmpty()
+        } else {
+            emptyList()
+        }
+        val discoveryPool = (ytRaw + saavnRaw)
+            .map(RadioTrackFilter::cleanTrackMetadata)
+            .filter(::isFreshUnheard)
+            .distinctBy { it.normalizedKey }
+
+        val unseenDiscovery = discoveryPool.filterNot { it.normalizedKey in previousRingSet }.shuffled(seedRng)
+        val fallbackDiscovery = discoveryPool.filter { it.normalizedKey in previousRingSet }.shuffled(seedRng)
+        val finalDiscovery = (unseenDiscovery + fallbackDiscovery).take(18)
+
+        if (finalDiscovery.isNotEmpty()) {
+            val updatedRing = (previousRing + finalDiscovery.map { it.normalizedKey })
+                .distinct()
+                .takeLast(54)
+            rotationPrefs.edit().putString("featured_ring_csv", updatedRing.joinToString("\n")).apply()
+        }
+
+        return if (finalDiscovery.isEmpty()) {
+            null
+        } else {
+            HomeSection(
                 id = "curated_featured_for_you",
                 title = "Featured For You",
-                eyebrow = "Play songs to personalize this mix",
-                query = introQuery
-            ),
-            seed = refreshSeed
-        )
+                subtitle = "Fresh unplayed discovery • Rotates every launch",
+                tracks = finalDiscovery
+            )
+        }
+    }
+
+    private suspend fun fetchDailyMixSections(effectiveCountry: String, seed: Int): List<HomeSection> {
+        val topPlayed = runCatching {
+            statsDao.observeTopPlayedTracks(25).first().map { it.toDomain() }
+        }.getOrDefault(emptyList())
+        val liked = runCatching {
+            trackDao.observeLiked().first().take(20).map { it.toDomain() }
+        }.getOrDefault(emptyList())
+        val recent = runCatching {
+            statsDao.observeRecentlyPlayed(20).first().map { it.toDomain() }
+        }.getOrDefault(emptyList())
+
+        val combinedSeeds = (topPlayed + liked + recent)
+            .map(RadioTrackFilter::cleanTrackMetadata)
+            .filter { it.title.isNotBlank() && it.artist.isNotBlank() && !it.artist.equals("Unknown Artist", true) }
+            .distinctBy { it.normalizedKey }
+
+        val artistClusters = combinedSeeds
+            .groupBy { TrackMatcher.normalizeArtist(it.artist) }
+            .entries
+            .sortedByDescending { it.value.size }
+            .take(6)
+
+        val fallbackQueries = when (effectiveCountry) {
+            "BD" -> listOf(
+                Triple("Daily Mix 1", "Bangla Acoustic & Modern Mix", "bangla modern acoustic tahsan minar mix"),
+                Triple("Daily Mix 2", "Bollywood & Romantic Essentials", "arijit singh pritam romantic hindi hits"),
+                Triple("Daily Mix 3", "Late Night Indie & Global Chill", "chill pop lofi night drive hits")
+            )
+            "US", "GB", "CA", "AU" -> listOf(
+                Triple("Daily Mix 1", "Pop & R&B Rotation", "the weeknd sza dua lipa mix"),
+                Triple("Daily Mix 2", "Indie & Late Night Drive", "indie pop arctic monkeys tame impala mix"),
+                Triple("Daily Mix 3", "Feel-Good Workout & Hits", "upbeat pop hiphop workout hits")
+            )
+            else -> listOf(
+                Triple("Daily Mix 1", "Hindi Romantic & Melodies", "arijit singh atif aslam pritam best mix"),
+                Triple("Daily Mix 2", "Punjabi & Desi Vibe Mix", "diljit dosanjh ap dhillon karan aujla mix"),
+                Triple("Daily Mix 3", "90s & Evergreen Bollywood", "kk sonu nigam shreya ghoshal classics mix")
+            )
+        }
+
+        val yt = sourceRegistry.getSource(AudioSourceType.YOUTUBE_MUSIC) ?: return emptyList()
+        val saavn = sourceRegistry.getSource(AudioSourceType.JIOSAAVN)
+        val mixRng = kotlin.random.Random(seed * 31 + 7)
+        val usedKeys = java.util.Collections.synchronizedSet(HashSet<String>())
+
+        return kotlinx.coroutines.coroutineScope {
+            (0 until 3).map { idx ->
+                async {
+                    val primaryCluster = artistClusters.getOrNull(idx)
+                    val partnerCluster = artistClusters.getOrNull((idx + 3) % artistClusters.size.coerceAtLeast(1))
+                    if (primaryCluster != null) {
+                        val seedTrack = primaryCluster.value.first()
+                        val displayArtist = seedTrack.artist.split(",").first().trim()
+                        val partnerArtist = partnerCluster?.value?.firstOrNull()?.artist?.split(",")?.firstOrNull()?.trim()
+                        val labelList = listOfNotNull(displayArtist, partnerArtist?.takeIf { !it.equals(displayArtist, true) })
+                        val subtitle = "Made with ${labelList.joinToString(", ")} & more"
+
+                        val radioTracks = yt.getRadioNext(seedTrack, limit = 14).getOrNull().orEmpty()
+                        val searchQuery = "${labelList.joinToString(" ")} songs mix"
+                        val searchedTracks = yt.searchTracks(searchQuery, limit = 14).getOrNull().orEmpty()
+                        val pool = (primaryCluster.value.take(3) + radioTracks + searchedTracks)
+                            .map(RadioTrackFilter::cleanTrackMetadata)
+                            .distinctBy { it.normalizedKey }
+                            .filter { usedKeys.add(it.normalizedKey) }
+                            .shuffled(mixRng)
+                            .take(15)
+
+                        if (pool.size >= 4) {
+                            HomeSection(
+                                id = "daily_mix_${idx + 1}",
+                                title = "Daily Mix ${idx + 1}",
+                                subtitle = subtitle,
+                                tracks = pool
+                            )
+                        } else null
+                    } else {
+                        val (title, sub, query) = fallbackQueries[idx]
+                        val ytTracks = yt.searchTracks(query, limit = 18).getOrNull().orEmpty()
+                        val saavnTracks = if (ytTracks.size < 6) {
+                            saavn?.searchTracks(query, limit = 14)?.getOrNull().orEmpty()
+                        } else {
+                            emptyList()
+                        }
+                        val pool = (ytTracks + saavnTracks)
+                            .map(RadioTrackFilter::cleanTrackMetadata)
+                            .distinctBy { it.normalizedKey }
+                            .filter { usedKeys.add(it.normalizedKey) }
+                            .shuffled(mixRng)
+                            .take(15)
+                        if (pool.size >= 4) {
+                            HomeSection(
+                                id = "daily_mix_${idx + 1}",
+                                title = title,
+                                subtitle = sub,
+                                tracks = pool
+                            )
+                        } else null
+                    }
+                }
+            }.mapNotNull { it.await() }
+        }
     }
 
     private suspend fun fetchCuratedSection(spec: CuratedCategorySpec, seed: Int): HomeSection? {
@@ -902,6 +1128,7 @@ data class SearchUiState(
     val directSuggestionTracks: List<Track> = emptyList(),
     val didYouMeanQuery: String? = null,
     val recentQueries: List<String> = emptyList(),
+    val artists: List<ArtistSearchMatch> = emptyList(),
     val results: List<Track> = emptyList(),
     val error: String? = null
 )
@@ -912,6 +1139,12 @@ class SearchViewModel @Inject constructor(
     private val sourceRegistry: SourceRegistry
 ) : ViewModel() {
 
+    private data class CachedSearchEntry(
+        val tracks: List<Track>,
+        val artists: List<ArtistSearchMatch>,
+        val didYouMeanQuery: String?
+    )
+
     private val _query = MutableStateFlow("")
     private val _filter = MutableStateFlow(SearchFilter.ALL)
     private val _isSearching = MutableStateFlow(false)
@@ -919,10 +1152,11 @@ class SearchViewModel @Inject constructor(
     private val _directTracks = MutableStateFlow<List<Track>>(emptyList())
     private val _didYouMean = MutableStateFlow<String?>(null)
     private val _recentQueries = MutableStateFlow<List<String>>(emptyList())
+    private val _artists = MutableStateFlow<List<ArtistSearchMatch>>(emptyList())
     private val _results = MutableStateFlow<List<Track>>(emptyList())
     private val _error = MutableStateFlow<String?>(null)
     private val _manualTrigger = MutableSharedFlow<Pair<String, SearchFilter>>(extraBufferCapacity = 2)
-    private val searchCache = LinkedHashMap<String, Pair<List<Track>, String?>>()
+    private val searchCache = LinkedHashMap<String, CachedSearchEntry>()
 
     private val liveSuggestionMeta = combine(_suggestions, _directTracks, _didYouMean, _recentQueries) { sugs, direct, dym, recent ->
         QuadSuggestionState(sugs, direct, dym, recent)
@@ -931,9 +1165,9 @@ class SearchViewModel @Inject constructor(
     val uiState: StateFlow<SearchUiState> = combine(
         combine(_query, _filter, liveSuggestionMeta) { q, filter, meta -> Triple(q, filter, meta) },
         _isSearching,
-        _results,
+        combine(_artists, _results) { artists, tracks -> artists to tracks },
         _error
-    ) { (q, filter, meta), loading, tracks, err ->
+    ) { (q, filter, meta), loading, (artists, tracks), err ->
         SearchUiState(
             query = q,
             filter = filter,
@@ -942,6 +1176,7 @@ class SearchViewModel @Inject constructor(
             directSuggestionTracks = meta.directTracks,
             didYouMeanQuery = meta.didYouMean,
             recentQueries = meta.recentQueries,
+            artists = artists,
             results = tracks,
             error = err
         )
@@ -1009,6 +1244,7 @@ class SearchViewModel @Inject constructor(
 
     private suspend fun executeSearch(query: String, filter: SearchFilter) {
         if (query.isBlank()) {
+            _artists.value = emptyList()
             _results.value = emptyList()
             _suggestions.value = emptyList()
             _directTracks.value = emptyList()
@@ -1018,9 +1254,10 @@ class SearchViewModel @Inject constructor(
             return
         }
         val cacheKey = "${filter.name}|${query.trim().lowercase()}"
-        synchronized(searchCache) { searchCache[cacheKey] }?.let { (cachedTracks, cachedDym) ->
-            _results.value = cachedTracks
-            _didYouMean.value = cachedDym
+        synchronized(searchCache) { searchCache[cacheKey] }?.let { cached ->
+            _artists.value = cached.artists
+            _results.value = cached.tracks
+            _didYouMean.value = cached.didYouMeanQuery
             _error.value = null
             _isSearching.value = false
             return
@@ -1033,6 +1270,7 @@ class SearchViewModel @Inject constructor(
         val primaryTargets: List<AudioSourceType> = when (filter) {
             SearchFilter.ALL -> listOf(
                 AudioSourceType.YOUTUBE_MUSIC,
+                AudioSourceType.JIOSAAVN,
                 AudioSourceType.LOCAL,
                 AudioSourceType.NAVIDROME,
                 AudioSourceType.PLUGIN
@@ -1048,27 +1286,27 @@ class SearchViewModel @Inject constructor(
                 async {
                     val timeoutMs = when (type) {
                         AudioSourceType.LOCAL -> 1_500L
-                        AudioSourceType.YOUTUBE_MUSIC -> 5_500L
+                        AudioSourceType.YOUTUBE_MUSIC -> 6_500L
+                        AudioSourceType.JIOSAAVN -> 3_500L
                         else -> 2_500L
                     }
+                    val reqLimit = if (type == AudioSourceType.YOUTUBE_MUSIC) 38 else 25
                     kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
-                        sourceRegistry.getSource(type)?.searchTracksSmart(query, limit = 25)
+                        sourceRegistry.getSource(type)?.searchTracksSmart(query, limit = reqLimit)
                     }
                 }
             }.mapNotNull { it.await() }
-        }.toMutableList()
+        }
 
         val dym = combined.firstNotNullOfOrNull { it.getOrNull()?.didYouMeanQuery }
             ?.takeIf { !it.equals(query, ignoreCase = true) }
         _didYouMean.value = dym
 
-        // Only supplement SearchFilter.ALL from Mars (JioSaavn) if Jupiter + Earth returned sparse results.
-        val initialCount = combined.sumOf { it.getOrNull()?.tracks?.size ?: 0 }
-        if (filter == SearchFilter.ALL && initialCount < 6) {
-            kotlinx.coroutines.withTimeoutOrNull(2_500L) {
-                sourceRegistry.getSource(AudioSourceType.JIOSAAVN)?.searchTracksSmart(query, limit = 12)
-            }?.let { combined.add(it) }
-        }
+        val matchedArtists = combined
+            .flatMap { it.getOrNull()?.artists.orEmpty() }
+            .distinctBy { it.browseId.ifBlank { it.name.lowercase() } }
+            .take(6)
+        _artists.value = matchedArtists
 
         // Collect candidates preserving native relevance index per source
         val directSeeds = if (filter == SearchFilter.ALL || filter == SearchFilter.YOUTUBE) {
@@ -1102,14 +1340,14 @@ class SearchViewModel @Inject constructor(
                 }
             }
 
-        val ranked = rankSearchResults(query, deduped)
+        val ranked = rankSearchResults(query, deduped, hasMatchedArtist = matchedArtists.isNotEmpty())
         if (ranked.isNotEmpty()) {
             synchronized(searchCache) {
                 if (searchCache.size >= 30) {
                     val oldestKey = searchCache.keys.firstOrNull()
                     if (oldestKey != null) searchCache.remove(oldestKey)
                 }
-                searchCache[cacheKey] = ranked to dym
+                searchCache[cacheKey] = CachedSearchEntry(ranked, matchedArtists, dym)
             }
         }
         _results.value = ranked
@@ -1128,11 +1366,16 @@ class SearchViewModel @Inject constructor(
         val recentQueries: List<String>
     )
 
-    private fun rankSearchResults(query: String, candidates: List<IndexedTrack>): List<Track> {
+    private fun rankSearchResults(
+        query: String,
+        candidates: List<IndexedTrack>,
+        hasMatchedArtist: Boolean = false
+    ): List<Track> {
         val q = query.trim().lowercase()
         if (q.isEmpty() || candidates.isEmpty()) return candidates.map { it.track }
         val tokens = q.split(Regex("\\s+")).filter { it.length >= 2 }
-        val isLikelyLyricQuery = tokens.size >= 3 || q.contains("lyrics")
+        val isMoodOrGenreQuery = tokens.any { it in BROAD_DISCOVERY_TOKENS }
+        val isLikelyLyricQuery = !isMoodOrGenreQuery && (tokens.size >= 3 || q.contains("lyrics"))
 
         return candidates.sortedByDescending { (track, nativeIdx) ->
             val title = track.title.lowercase()
@@ -1140,46 +1383,61 @@ class SearchViewModel @Inject constructor(
             val haystack = "$title $artist"
             val hayWords = haystack.split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }
 
-            // Preserve native top rank (which already incorporates typo repair + iTunes/Songs official ranking)
-            var score = (62 - minOf(nativeIdx, 22) * 2)
+            // Preserve native top rank (which already incorporates typo repair + playlist/chart expansion)
+            var score = (70 - minOf(nativeIdx, 30) * 2)
             score += when (track.sourceType) {
-                AudioSourceType.LOCAL -> 22
-                AudioSourceType.YOUTUBE_MUSIC -> if (track.sourceUri.startsWith("songly://match/")) 8 else 22
+                AudioSourceType.LOCAL -> 18
+                AudioSourceType.YOUTUBE_MUSIC -> if (track.sourceUri.startsWith("songly://match/")) 8 else 20
                 AudioSourceType.NAVIDROME, AudioSourceType.PLUGIN, AudioSourceType.MONOCHROME -> 10
-                AudioSourceType.JIOSAAVN -> -6
+                AudioSourceType.JIOSAAVN -> if (isMoodOrGenreQuery) 8 else -4
             }
 
             // Down-rank low-relevance variants (karaoke/slowed/reverb/cover/8d/status) unless explicitly asked
             VARIANT_PENALTY_MARKERS.forEach { marker ->
-                if (haystack.contains(marker) && !q.contains(marker)) {
-                    score -= if (isLikelyLyricQuery) 48 else 42
+                val allowedForMood = isMoodOrGenreQuery && (marker == "lofi" || marker == "lo-fi" || marker == "unplugged")
+                if (!allowedForMood && haystack.contains(marker) && !q.contains(marker)) {
+                    score -= if (isLikelyLyricQuery) 48 else 40
                 }
             }
 
-            // Exact & prefix intent polish
-            if (title == q) score += 26
-            else if (title.startsWith(q)) score += 16
-            else if (title.contains(q)) score += 10
-            if (artist.contains(q)) score += 12
-
-            tokens.forEach { tok ->
-                val tokSkel = consonantSkeleton(tok)
-                val matched = when {
-                    haystack.contains(tok) -> 8
-                    tok.length >= 4 && hayWords.any { w ->
-                        (tokSkel.length >= 3 && consonantSkeleton(w) == tokSkel) ||
-                            isWithinEdits(tok, w, if (tok.length >= 5) 2 else 1)
-                    } -> 6
-                    else -> 0
-                }
-                score += matched
+            // Literal title matches shouldn't hijack mood/genre searches (e.g., "sad song" or "bhojpuri song")
+            if (!isMoodOrGenreQuery) {
+                if (title == q) score += 26
+                else if (title.startsWith(q)) score += 16
+                else if (title.contains(q)) score += 10
+            } else {
+                if (title == q) score -= 6
             }
-            score += (bigramDice(q, title) * 10f).toInt()
+            if (artist.contains(q)) score += if (hasMatchedArtist) 18 else 12
+
+            if (!isMoodOrGenreQuery) {
+                tokens.forEach { tok ->
+                    val tokSkel = consonantSkeleton(tok)
+                    val matched = when {
+                        haystack.contains(tok) -> 8
+                        tok.length >= 4 && hayWords.any { w ->
+                            (tokSkel.length >= 3 && consonantSkeleton(w) == tokSkel) ||
+                                isWithinEdits(tok, w, if (tok.length >= 5) 2 else 1)
+                        } -> 6
+                        else -> 0
+                    }
+                    score += matched
+                }
+                score += (bigramDice(q, title) * 10f).toInt()
+            }
             score
         }.map { it.track }
     }
 
     private companion object {
+        val BROAD_DISCOVERY_TOKENS = setOf(
+            "song", "songs", "gana", "gane", "gaana", "music", "mix", "playlist",
+            "hits", "hit", "top", "best", "new", "latest", "sad", "lofi", "romantic",
+            "love", "party", "workout", "gym", "devotional", "bhajan", "bhojpuri",
+            "punjabi", "hindi", "bengali", "bangla", "tamil", "telugu", "marathi",
+            "haryanvi", "rap", "hiphop", "chill", "vibe", "mood", "broken", "heartbreak",
+            "drive", "travel"
+        )
         val VARIANT_PENALTY_MARKERS = listOf(
             "karaoke", "instrumental", "8d", "slowed", "reverb", "nightcore",
             "ringtone", "status", "speed up", "sped up", "cover", "unplugged",
@@ -1823,6 +2081,11 @@ class SocialSyncViewModel @Inject constructor(
     fun setNotificationsEnabled(enabled: Boolean) = coordinator.setNotificationsEnabled(enabled)
     fun setRequireEntryApproval(require: Boolean) = coordinator.setRequireEntryApproval(require)
     fun setAllowParticipantControl(allow: Boolean) = coordinator.setAllowParticipantControl(allow)
+    fun setAllowGuestQueueSuggestions(allow: Boolean) = coordinator.setAllowGuestQueueSuggestions(allow)
+    suspend fun searchTracksForPartyQueue(query: String): List<Track> = coordinator.searchTracksForPartyQueue(query)
+    fun suggestTrackToParty(track: Track) = coordinator.suggestTrackToParty(track)
+    fun approveQueueSuggestion(id: String, playNext: Boolean) = coordinator.approveQueueSuggestion(id, playNext)
+    fun declineQueueSuggestion(id: String) = coordinator.declineQueueSuggestion(id)
     fun approveJoinRequest(senderId: String) = coordinator.approveJoinRequest(senderId)
     fun declineJoinRequest(senderId: String) = coordinator.declineJoinRequest(senderId)
     fun toggleRoomPlayPause() = coordinator.toggleRoomPlayPause()
@@ -1850,4 +2113,129 @@ class SocialSyncViewModel @Inject constructor(
     fun leaveOrStop() = coordinator.leaveOrStop()
     fun dismissEndedPartyPrompt() = coordinator.dismissEndedPartyPrompt()
     fun startOwnPartyFromCurrent(): String = coordinator.startOwnPartyFromCurrent()
+    fun openFriendBlend(handle: String) = coordinator.openFriendBlend(handle)
+    fun dismissBlendSheet() = coordinator.dismissBlendSheet()
+    fun playBlendTracks(tracks: List<Track>, startIndex: Int = 0) = coordinator.playBlendTracks(tracks, startIndex)
+    fun playPartyRoomBlend() = coordinator.playPartyRoomBlend()
+}
+
+@HiltViewModel
+class ArtistViewModel @Inject constructor(
+    private val sourceRegistry: SourceRegistry,
+    savedStateHandle: SavedStateHandle
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(ArtistUiState())
+    val uiState: StateFlow<ArtistUiState> = _uiState.asStateFlow()
+
+    init {
+        val rawQuery = savedStateHandle.get<String>("query").orEmpty()
+        val rawBrowseId = savedStateHandle.get<String>("browseId").orEmpty()
+        val decodedQuery = runCatching { URLDecoder.decode(rawQuery, "UTF-8") }
+            .getOrDefault(rawQuery)
+            .trim()
+            .takeIf { it != "_" }
+            .orEmpty()
+        val decodedBrowseId = runCatching { URLDecoder.decode(rawBrowseId, "UTF-8") }
+            .getOrDefault(rawBrowseId)
+            .trim()
+            .takeIf { it.isNotBlank() && it != "_" }
+        if (decodedQuery.isNotBlank() || decodedBrowseId != null) {
+            loadArtist(query = decodedQuery, browseId = decodedBrowseId)
+        }
+    }
+
+    fun loadArtist(query: String, browseId: String? = null) {
+        val cleanName = query.trim().ifBlank { browseId.orEmpty() }
+        val target = browseId?.takeIf { it.isNotBlank() } ?: cleanName
+        if (target.isBlank()) {
+            _uiState.value = ArtistUiState(isLoading = false, artistQuery = cleanName, error = "Artist not found")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.value = ArtistUiState(isLoading = true, artistQuery = cleanName)
+            val yt = sourceRegistry.getSource(AudioSourceType.YOUTUBE_MUSIC)
+            val saavn = sourceRegistry.getSource(AudioSourceType.JIOSAAVN)
+            val fetched = kotlinx.coroutines.coroutineScope {
+                val ytDeferred = async { yt?.getArtistProfile(target)?.getOrNull() }
+                val backupSongsDeferred = async {
+                    if (cleanName.isNotBlank()) yt?.searchTracks("$cleanName songs", limit = 25)?.getOrNull().orEmpty()
+                    else emptyList()
+                }
+                val saavnDeferred = async {
+                    if (cleanName.isNotBlank()) saavn?.searchTracks(cleanName, limit = 15)?.getOrNull().orEmpty()
+                    else emptyList()
+                }
+                val profile = ytDeferred.await()
+                val extraSongs = (backupSongsDeferred.await() + saavnDeferred.await())
+                    .map(RadioTrackFilter::cleanTrackMetadata)
+                profile to extraSongs
+            }
+            val (profile, extraSongs) = fetched
+            if (profile != null) {
+                val mergedSongs = (profile.topSongs + extraSongs.filter {
+                    it.artist.contains(profile.name, ignoreCase = true)
+                }).map(RadioTrackFilter::cleanTrackMetadata).distinctBy { it.normalizedKey }
+                _uiState.value = ArtistUiState(
+                    isLoading = false,
+                    artistQuery = cleanName.ifBlank { profile.name },
+                    profile = profile.copy(topSongs = mergedSongs.ifEmpty { profile.topSongs })
+                )
+            } else if (extraSongs.isNotEmpty()) {
+                _uiState.value = ArtistUiState(
+                    isLoading = false,
+                    artistQuery = cleanName,
+                    profile = ArtistProfile(
+                        browseId = target,
+                        name = cleanName,
+                        subtitle = "${extraSongs.size} songs",
+                        artworkUrl = extraSongs.firstOrNull()?.artworkUrl,
+                        topSongs = extraSongs
+                    )
+                )
+            } else {
+                _uiState.value = ArtistUiState(
+                    isLoading = false,
+                    artistQuery = cleanName,
+                    error = "Couldn't load artist profile right now"
+                )
+            }
+        }
+    }
+
+    fun openCollection(item: ArtistCollectionItem) {
+        viewModelScope.launch {
+            _uiState.value = _uiState.value.copy(
+                selectedAlbum = item,
+                isAlbumLoading = true,
+                albumTracks = emptyList()
+            )
+            val yt = sourceRegistry.getSource(AudioSourceType.YOUTUBE_MUSIC)
+            val tracks = yt?.getCollectionTracks(item.browseId, limit = 40)
+                ?.getOrNull()
+                .orEmpty()
+                .map(RadioTrackFilter::cleanTrackMetadata)
+                .distinctBy { it.normalizedKey }
+            val fallback = if (tracks.isEmpty()) {
+                yt?.searchTracks("${item.title} ${_uiState.value.profile?.name.orEmpty()}", limit = 15)
+                    ?.getOrNull()
+                    .orEmpty()
+                    .map(RadioTrackFilter::cleanTrackMetadata)
+            } else {
+                tracks
+            }
+            _uiState.value = _uiState.value.copy(
+                isAlbumLoading = false,
+                albumTracks = fallback
+            )
+        }
+    }
+
+    fun dismissCollection() {
+        _uiState.value = _uiState.value.copy(
+            selectedAlbum = null,
+            isAlbumLoading = false,
+            albumTracks = emptyList()
+        )
+    }
 }

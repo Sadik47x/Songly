@@ -93,6 +93,8 @@ fun SmartDjScreen(
     onPlayQueue: (List<Track>, Int) -> Unit,
     onPlayRadio: (Track) -> Unit,
     onPlayNext: (Track) -> Unit,
+    onToggleLike: (Track) -> Unit = {},
+    onOpenArtist: (String, String) -> Unit = { _, _ -> },
     onAddToPlaylist: (Track) -> Unit,
     onExcludeTrack: (Track) -> Unit,
     onUnexclude: (String) -> Unit,
@@ -464,6 +466,11 @@ fun SmartDjScreen(
                         isCurrentTrack = track.id == currentTrackId,
                         onClick = { onPlayQueue(mix.tracks, idx) },
                         onPlayNext = { onPlayNext(track) },
+                        onToggleLike = { onToggleLike(track) },
+                        onViewArtist = {
+                            val primary = track.artist.split(",", "&", "feat.", "ft.", ignoreCase = true).first().trim()
+                            if (primary.isNotBlank()) onOpenArtist(primary, "")
+                        },
                         onAddToPlaylist = { onAddToPlaylist(track) },
                         downloadEntry = downloads[track.id],
                         onDownloadClick = { onDownloadTrack(track) },

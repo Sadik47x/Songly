@@ -73,6 +73,34 @@ data class LyricsDocument(
     val lines: List<LyricLine>
 )
 
+@Serializable
+data class ArtistSearchMatch(
+    val browseId: String,
+    val name: String,
+    val subtitle: String = "",
+    val artworkUrl: String? = null
+)
+
+@Serializable
+data class ArtistCollectionItem(
+    val browseId: String,
+    val title: String,
+    val subtitle: String = "",
+    val artworkUrl: String? = null,
+    val isArtist: Boolean = false
+)
+
+@Serializable
+data class ArtistProfile(
+    val browseId: String,
+    val name: String,
+    val subtitle: String = "",
+    val artworkUrl: String? = null,
+    val topSongs: List<Track> = emptyList(),
+    val albums: List<ArtistCollectionItem> = emptyList(),
+    val similarArtists: List<ArtistCollectionItem> = emptyList()
+)
+
 /**
  * Snapshot of current playback state consumed by UI layers.
  */

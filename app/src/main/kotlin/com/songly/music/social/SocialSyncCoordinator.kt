@@ -6,11 +6,15 @@ import android.os.SystemClock
 import android.provider.Settings
 import com.songly.music.BuildConfig
 import com.songly.music.core.database.UserPreferencesRepository
+import com.songly.music.core.database.dao.StatsDao
+import com.songly.music.core.database.dao.TrackDao
+import com.songly.music.core.database.entity.toDomain
 import com.songly.music.core.model.AudioSourceType
 import com.songly.music.core.model.Track
 import com.songly.music.integrations.DeveloperTelemetry
 import com.songly.music.integrations.RemoteConfigManager
 import com.songly.music.playback.PlaybackCoordinator
+import com.songly.music.playback.RadioTrackFilter
 import com.songly.music.source.api.SourceRegistry
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.net.URLEncoder
@@ -24,7 +28,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -75,10 +82,34 @@ data class PendingJoinRequest(
     val senderHandle: String = ""
 )
 
+data class PendingQueueSuggestion(
+    val id: String,
+    val track: Track,
+    val senderId: String,
+    val senderName: String,
+    val senderHandle: String = "",
+    val requestedAtMs: Long
+)
+
 data class EndedPartyPrompt(
     val hostName: String,
     val reason: String,
     val closedByTimeout: Boolean = false
+)
+
+data class BlendPreview(
+    val matchPercent: Int,
+    val sharedArtists: List<String>,
+    val vibeLabel: String
+)
+
+data class ActiveBlendSheetState(
+    val title: String,
+    val subtitle: String,
+    val matchPercent: Int,
+    val sharedArtists: List<String>,
+    val tracks: List<Track>,
+    val sourceTagsByTrackId: Map<String, String> = emptyMap()
 )
 
 data class PartyBannerEvent(
@@ -93,6 +124,7 @@ data class SocialSyncUiState(
     val isWaitingApproval: Boolean = false,
     val requireEntryApproval: Boolean = false,
     val allowParticipantControl: Boolean = false,
+    val allowGuestQueueSuggestions: Boolean = false,
     val roomCode: String = "",
     val pairingPin: String = "",
     val hostName: String = "",
@@ -101,6 +133,8 @@ data class SocialSyncUiState(
     val inRoomHandles: Set<String> = emptySet(),
     val invitedFriendHandles: Set<String> = emptySet(),
     val pendingJoinRequests: List<PendingJoinRequest> = emptyList(),
+    val pendingQueueSuggestions: List<PendingQueueSuggestion> = emptyList(),
+    val queueRequesters: Map<String, String> = emptyMap(),
     val feed: List<SocialFeedMessage> = emptyList(),
     val estimatedDriftMs: Long = 0L,
     val networkRttMs: Long = 0L,
@@ -115,7 +149,11 @@ data class SocialSyncUiState(
     val friends: List<FriendRecord> = emptyList(),
     val incomingRequests: List<IncomingFriendRequest> = emptyList(),
     val incomingInvites: List<IncomingPartyInvite> = emptyList(),
-    val endedPartyPrompt: EndedPartyPrompt? = null
+    val endedPartyPrompt: EndedPartyPrompt? = null,
+    val friendBlendMap: Map<String, BlendPreview> = emptyMap(),
+    val roomBlendPreview: BlendPreview? = null,
+    val isGeneratingBlend: Boolean = false,
+    val activeBlendSheet: ActiveBlendSheetState? = null
 )
 
 /**
@@ -132,7 +170,9 @@ class SocialSyncCoordinator @Inject constructor(
     private val prefsRepo: UserPreferencesRepository,
     private val lanDiscoveryManager: LanDiscoveryManager,
     private val remoteConfigManager: RemoteConfigManager,
-    private val developerTelemetry: DeveloperTelemetry
+    private val developerTelemetry: DeveloperTelemetry,
+    private val statsDao: StatsDao,
+    private val trackDao: TrackDao
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -148,7 +188,12 @@ class SocialSyncCoordinator @Inject constructor(
 
     private var onlineRelay: OnlinePinRelaySession? = null
     private var lanServer: LanRoomServer? = null
-    private var lanClientWs: WebSocket? = null
+    private var lanHostPort: Int = 0
+    @Volatile
+    private var lanActivePeerCount: Int = 0
+    private var lanClientWs: LanWebSocketClient? = null
+    private val lanAttemptedEndpoints = LinkedHashSet<String>()
+    private val queueRequestersMutable = LinkedHashMap<String, String>()
     private var lanDiscoveryJob: Job? = null
     private var lanPingJob: Job? = null
     @Volatile
@@ -156,6 +201,9 @@ class SocialSyncCoordinator @Inject constructor(
     private val roomStateLock = Any()
     private val onlineMembers = LinkedHashSet<String>()
     private val roomMemberMap = LinkedHashMap<String, RoomMemberInfo>()
+    private val roomMemberTasteMap = LinkedHashMap<String, TasteSignature>()
+    @Volatile
+    private var myTasteSignature: TasteSignature? = null
     private val admittedGuestIds = LinkedHashSet<String>()
     private val confirmedGuestIds = LinkedHashSet<String>()
     private val invitedTokens = LinkedHashSet<String>()
@@ -231,6 +279,332 @@ class SocialSyncCoordinator @Inject constructor(
                 }
         }
         migrateExistingHandleToD1IfNeeded()
+        observeAndShareLocalTaste()
+    }
+
+    private fun observeAndShareLocalTaste() {
+        scope.launch {
+            while (isActive) {
+                refreshLocalTasteSnapshot(shareIfChanged = persisted.profile.handle.isNotBlank())
+                delay(45_000L)
+            }
+        }
+    }
+
+    private suspend fun refreshLocalTasteSnapshot(shareIfChanged: Boolean) {
+        val topPlayed = runCatching { statsDao.observeTopPlayedTracks(18).first().map { it.toDomain() } }.getOrDefault(emptyList())
+        val liked = runCatching { trackDao.observeLiked().first().take(18).map { it.toDomain() } }.getOrDefault(emptyList())
+        val recent = runCatching { statsDao.observeRecentlyPlayed(15).first().map { it.toDomain() } }.getOrDefault(emptyList())
+        val pool = (topPlayed + liked + recent)
+            .map(RadioTrackFilter::cleanTrackMetadata)
+            .filter { it.title.isNotBlank() && it.artist.isNotBlank() && !it.artist.equals("Unknown Artist", true) }
+
+        val artistCounts = LinkedHashMap<String, Int>()
+        val artistCanonical = LinkedHashMap<String, String>()
+        pool.forEachIndexed { idx, track ->
+            val primary = track.artist.split(",", "&", "feat.", "ft.", ignoreCase = true).first().trim()
+            val key = primary.lowercase()
+            if (primary.isNotBlank()) {
+                artistCanonical.putIfAbsent(key, primary)
+                artistCounts[key] = (artistCounts[key] ?: 0) + if (idx < 10) 2 else 1
+            }
+        }
+        val topArtists = artistCounts.entries
+            .sortedByDescending { it.value }
+            .mapNotNull { artistCanonical[it.key] }
+            .take(8)
+        val topKeys = pool.distinctBy { it.normalizedKey }.take(10).map { it.normalizedKey }
+        val textBlob = pool.joinToString(" ") { "${it.title} ${it.artist}".lowercase() }
+        val vibeTags = buildList {
+            if (textBlob.contains("arijit") || textBlob.contains("pritam") || textBlob.contains("romantic") || textBlob.contains("bollywood")) add("Hindi")
+            if (textBlob.contains("punjabi") || textBlob.contains("diljit") || textBlob.contains("ap dhillon") || textBlob.contains("karan aujla")) add("Punjabi")
+            if (textBlob.contains("bangla") || textBlob.contains("bengali") || textBlob.contains("tahsan")) add("Bangla")
+            if (textBlob.contains("bhojpuri") || textBlob.contains("pawan singh") || textBlob.contains("khesari")) add("Bhojpuri")
+            if (textBlob.contains("lofi") || textBlob.contains("chill") || textBlob.contains("acoustic")) add("Chill")
+            if (textBlob.contains("weeknd") || textBlob.contains("pop") || textBlob.contains("dua lipa")) add("Pop")
+            if (isEmpty() && topArtists.isNotEmpty()) add("Mixed Hits")
+        }.take(3)
+
+        val sig = TasteSignature(
+            ownerHandle = persisted.profile.handle,
+            topArtists = topArtists,
+            topTrackKeys = topKeys,
+            vibeTags = vibeTags,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        myTasteSignature = sig
+        if (sig.topArtists.isNotEmpty()) {
+            synchronized(roomStateLock) {
+                if (_uiState.value.role != SyncRole.NONE) {
+                    roomMemberTasteMap[localSenderId] = sig
+                }
+            }
+        }
+        recomputeBlendPreviews()
+
+        if (shareIfChanged && sig.topArtists.isNotEmpty() && persisted.profile.handle.isNotBlank()) {
+            val encoded = TasteBlendEngine.encode(sig)
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest("${sig.ownerHandle}|${sig.topArtists.joinToString(",")}|${sig.topTrackKeys.take(4).joinToString(",")}".toByteArray())
+                .joinToString("") { "%02x".format(it) }
+                .take(16)
+            val prevDigest = prefs.getString("last_taste_digest", "").orEmpty()
+            if (digest != prevDigest) {
+                val me = persisted.profile
+                val targets = persisted.friends.filter { it.status == FriendStatus.ACCEPTED }.take(8)
+                if (targets.isNotEmpty()) {
+                    targets.forEach { friend ->
+                        deliverInboxEnvelope(
+                            targetHandle = friend.handle,
+                            envelope = SocialInboxEnvelope(
+                                id = UUID.randomUUID().toString(),
+                                type = "TASTE_SHARE",
+                                fromHandle = me.handle,
+                                fromDisplayName = me.displayName.ifBlank { me.handle },
+                                tasteSignatureJson = encoded,
+                                sentAtMs = System.currentTimeMillis()
+                            )
+                        )
+                    }
+                    prefs.edit().putString("last_taste_digest", digest).apply()
+                }
+            }
+        }
+    }
+
+    private fun currentTasteJson(): String {
+        val sig = myTasteSignature ?: return ""
+        if (sig.topArtists.isEmpty()) return ""
+        return TasteBlendEngine.encode(sig.copy(ownerHandle = persisted.profile.handle))
+    }
+
+    private fun snapshotRoomTasteMap(): Map<String, String> = synchronized(roomStateLock) {
+        roomMemberTasteMap.mapValues { (_, sig) -> TasteBlendEngine.encode(sig) }
+    }
+
+    private fun recomputeBlendPreviews() {
+        val mine = myTasteSignature
+        val friendsSnap = persisted.friends
+        val fMap = LinkedHashMap<String, BlendPreview>()
+        friendsSnap.forEach { f ->
+            val peerSig = TasteBlendEngine.decodeOrNull(f.tasteSignatureJson)
+            val comp = TasteBlendEngine.computeFriendBlend(mine, peerSig)
+            if (comp != null) {
+                fMap[f.handle.lowercase()] = BlendPreview(
+                    matchPercent = comp.matchPercent,
+                    sharedArtists = comp.sharedArtists,
+                    vibeLabel = comp.vibeLabel
+                )
+            }
+        }
+        val roomComp = synchronized(roomStateLock) {
+            val allSigs = roomMemberTasteMap.values.toList()
+            if (allSigs.size >= 2) TasteBlendEngine.computeRoomBlend(allSigs) else null
+        }
+        val roomPreview = roomComp?.let {
+            BlendPreview(it.matchPercent, it.sharedArtists, it.vibeLabel)
+        }
+        _uiState.update { curr ->
+            curr.copy(
+                friendBlendMap = fMap,
+                roomBlendPreview = roomPreview
+            )
+        }
+    }
+
+    fun dismissBlendSheet() {
+        _uiState.update { it.copy(activeBlendSheet = null) }
+    }
+
+    fun openFriendBlend(rawHandle: String) {
+        val handle = SocialHandleHelper.normalizeHandle(rawHandle)
+        val friend = persisted.friends.firstOrNull { it.handle == handle } ?: return
+        val friendSig = TasteBlendEngine.decodeOrNull(friend.tasteSignatureJson)
+        if (friendSig == null || friendSig.topArtists.isEmpty()) {
+            _uiState.update {
+                it.copy(statusMessage = "${friend.displayName.ifBlank { "@$handle" }} hasn't synced taste yet — ask them to open Songly once.")
+            }
+            return
+        }
+        _uiState.update { it.copy(isGeneratingBlend = true, statusMessage = "Building Blend with @$handle…") }
+        scope.launch {
+            if (myTasteSignature == null || myTasteSignature?.topArtists.isNullOrEmpty()) {
+                refreshLocalTasteSnapshot(shareIfChanged = false)
+            }
+            val mine = myTasteSignature
+            val blendComp = TasteBlendEngine.computeFriendBlend(mine, friendSig)
+            val yt = sourceRegistry.getSource(AudioSourceType.YOUTUBE_MUSIC)
+            val saavn = sourceRegistry.getSource(AudioSourceType.JIOSAAVN)
+            val myArtists = mine?.topArtists.orEmpty().take(3)
+            val peerArtists = friendSig.topArtists.take(3)
+            val sharedNorm = blendComp?.sharedArtists.orEmpty().map { it.lowercase() }.toSet()
+
+            val myList = mutableListOf<Track>()
+            val peerList = mutableListOf<Track>()
+            coroutineScope {
+                val myJobs = myArtists.map { artist ->
+                    async {
+                        val tracks = yt?.searchTracks("$artist hit songs", limit = 8)?.getOrNull().orEmpty()
+                        artist to tracks
+                    }
+                }
+                val peerJobs = peerArtists.map { artist ->
+                    async {
+                        val ytTracks = yt?.searchTracks("$artist hit songs", limit = 8)?.getOrNull().orEmpty()
+                        val pool = if (ytTracks.size < 3) {
+                            ytTracks + saavn?.searchTracks(artist, limit = 6)?.getOrNull().orEmpty()
+                        } else ytTracks
+                        artist to pool
+                    }
+                }
+                myJobs.forEach { myList.addAll(it.await().second) }
+                peerJobs.forEach { peerList.addAll(it.await().second) }
+            }
+
+            val finalTracks = mutableListOf<Track>()
+            val tagMap = LinkedHashMap<String, String>()
+            val seenKeys = HashSet<String>()
+            val peerLabel = friend.displayName.ifBlank { "@$handle" }
+            val maxLen = maxOf(myList.size, peerList.size)
+            for (i in 0 until maxLen) {
+                if (finalTracks.size >= 18) break
+                myList.getOrNull(i)?.let(RadioTrackFilter::cleanTrackMetadata)?.let { t ->
+                    if (seenKeys.add(t.normalizedKey)) {
+                        val primaryArt = t.artist.split(",", "&").first().trim().lowercase()
+                        val tag = if (primaryArt in sharedNorm) "Both Love" else "For You"
+                        tagMap[t.id] = tag
+                        finalTracks.add(t)
+                    }
+                }
+                if (finalTracks.size >= 18) break
+                peerList.getOrNull(i)?.let(RadioTrackFilter::cleanTrackMetadata)?.let { t ->
+                    if (seenKeys.add(t.normalizedKey)) {
+                        val primaryArt = t.artist.split(",", "&").first().trim().lowercase()
+                        val tag = if (primaryArt in sharedNorm) "Both Love" else "For @$handle"
+                        tagMap[t.id] = tag
+                        finalTracks.add(t)
+                    }
+                }
+            }
+
+            if (finalTracks.isEmpty()) {
+                _uiState.update {
+                    it.copy(isGeneratingBlend = false, statusMessage = "Couldn't build Blend tracks right now")
+                }
+                return@launch
+            }
+            val pct = blendComp?.matchPercent ?: 75
+            _uiState.update {
+                it.copy(
+                    isGeneratingBlend = false,
+                    statusMessage = null,
+                    activeBlendSheet = ActiveBlendSheetState(
+                        title = "You + $peerLabel Blend",
+                        subtitle = blendComp?.vibeLabel ?: "Shared taste mix",
+                        matchPercent = pct,
+                        sharedArtists = blendComp?.sharedArtists.orEmpty(),
+                        tracks = finalTracks,
+                        sourceTagsByTrackId = tagMap
+                    )
+                )
+            }
+        }
+    }
+
+    fun playBlendTracks(tracks: List<Track>, startIndex: Int = 0) {
+        if (tracks.isEmpty()) return
+        val state = _uiState.value
+        if (state.role == SyncRole.GUEST && state.isConnected && !state.allowParticipantControl) {
+            _uiState.update { it.copy(statusMessage = "Only Host can start a new queue in this locked Party") }
+            return
+        }
+        mainScope.launch {
+            playbackCoordinator.playQueue(tracks, startIndex.coerceIn(0, tracks.lastIndex))
+        }
+        dismissBlendSheet()
+    }
+
+    fun playPartyRoomBlend() {
+        val state = _uiState.value
+        if (state.role == SyncRole.NONE || !state.isConnected) return
+        val allSigs = synchronized(roomStateLock) {
+            myTasteSignature?.takeIf { it.topArtists.isNotEmpty() }?.let { roomMemberTasteMap[localSenderId] = it }
+            roomMemberTasteMap.entries.map { (id, sig) -> id to sig }
+        }.filter { it.second.topArtists.isNotEmpty() }
+
+        if (allSigs.isEmpty()) {
+            _uiState.update { it.copy(statusMessage = "Play a few songs first so room members share taste signatures") }
+            return
+        }
+        if (state.role == SyncRole.GUEST && !state.allowParticipantControl && !state.allowGuestQueueSuggestions) {
+            _uiState.update { it.copy(statusMessage = "Host controls playback & queue suggestions in this room") }
+            return
+        }
+
+        _uiState.update { it.copy(isGeneratingBlend = true, statusMessage = "Mixing Party Room Blend…") }
+        scope.launch {
+            val blendComp = TasteBlendEngine.computeRoomBlend(allSigs.map { it.second })
+            val seeds = blendComp?.seedArtists.orEmpty().ifEmpty { allSigs.flatMap { it.second.topArtists }.distinct().take(5) }
+            val yt = sourceRegistry.getSource(AudioSourceType.YOUTUBE_MUSIC)
+            val perSeedTracks = coroutineScope {
+                seeds.map { artist ->
+                    async {
+                        artist to yt?.searchTracks("$artist popular songs", limit = 6)?.getOrNull().orEmpty()
+                    }
+                }.map { it.await() }
+            }
+
+            val blended = mutableListOf<Track>()
+            val seen = HashSet<String>()
+            val requesterLabels = LinkedHashMap<String, String>()
+            val maxDepth = perSeedTracks.maxOfOrNull { it.second.size } ?: 0
+            for (d in 0 until maxDepth) {
+                if (blended.size >= 18) break
+                for ((seedArtist, tracks) in perSeedTracks) {
+                    val t = tracks.getOrNull(d)?.let(RadioTrackFilter::cleanTrackMetadata) ?: continue
+                    if (seen.add(t.normalizedKey)) {
+                        blended.add(t)
+                        val owner = allSigs.firstOrNull { (_, sig) ->
+                            sig.topArtists.any { it.equals(seedArtist, ignoreCase = true) }
+                        }?.second?.ownerHandle?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                        requesterLabels[t.id] = owner ?: "Room Blend"
+                        if (blended.size >= 18) break
+                    }
+                }
+            }
+
+            if (blended.isEmpty()) {
+                _uiState.update { it.copy(isGeneratingBlend = false, statusMessage = "Couldn't load Room Blend right now") }
+                return@launch
+            }
+
+            val pct = blendComp?.matchPercent ?: 80
+            if (state.role == SyncRole.HOST || state.allowParticipantControl) {
+                synchronized(roomStateLock) {
+                    queueRequestersMutable.putAll(requesterLabels)
+                }
+                _uiState.update {
+                    it.copy(
+                        isGeneratingBlend = false,
+                        queueRequesters = synchronized(roomStateLock) { queueRequestersMutable.toMap() },
+                        statusMessage = "Playing Room Blend (${pct}% taste match)"
+                    )
+                }
+                emitTopBanner("Playing Room Blend · ${pct}% taste match", isAccent = true)
+                mainScope.launch {
+                    playbackCoordinator.playQueue(blended, 0)
+                }
+            } else {
+                // Guest with Queue Suggestions enabled suggests top 2 blended tracks cleanly
+                blended.take(2).forEach { suggestTrackToParty(it) }
+                _uiState.update {
+                    it.copy(
+                        isGeneratingBlend = false,
+                        statusMessage = "Suggested 2 Room Blend picks to Host!"
+                    )
+                }
+            }
+        }
     }
 
     fun defaultDeviceName(): String =
@@ -398,6 +772,7 @@ class SocialSyncCoordinator @Inject constructor(
                     positionMs = p.positionMs,
                     isPlaying = p.isPlaying,
                     allowParticipantControl = allow,
+                    allowGuestQueueSuggestions = state.allowGuestQueueSuggestions,
                     serverNowMs = System.currentTimeMillis()
                 ),
                 relay = relay
@@ -409,6 +784,129 @@ class SocialSyncCoordinator @Inject constructor(
                     text = if (allow) "allowed participants to control music" else "switched to Host-only controls",
                     serverNowMs = System.currentTimeMillis()
                 )
+            )
+        }
+    }
+
+    fun setAllowGuestQueueSuggestions(allow: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                allowGuestQueueSuggestions = allow,
+                statusMessage = if (allow) {
+                    "Guests can now suggest & add songs to the queue"
+                } else {
+                    "Guest queue suggestions paused"
+                }
+            )
+        }
+        val state = _uiState.value
+        val relay = onlineRelay
+        if (state.role == SyncRole.HOST && relay != null) {
+            val p = playbackCoordinator.uiState.value
+            sendRoomEnvelope(
+                SyncEnvelope(
+                    type = "ROOM_SETTINGS",
+                    senderId = localSenderId,
+                    senderHandle = persisted.profile.handle,
+                    hostName = state.hostName,
+                    pin = state.pairingPin,
+                    roomCode = state.roomCode,
+                    currentIndex = p.currentIndex.coerceAtLeast(0),
+                    positionMs = p.positionMs,
+                    isPlaying = p.isPlaying,
+                    allowParticipantControl = state.allowParticipantControl,
+                    allowGuestQueueSuggestions = allow,
+                    serverNowMs = System.currentTimeMillis()
+                ),
+                relay = relay
+            )
+        }
+    }
+
+    suspend fun searchTracksForPartyQueue(query: String): List<Track> = withContext(Dispatchers.IO) {
+        val q = query.trim()
+        if (q.length < 2) return@withContext emptyList()
+        sourceRegistry.getSource(AudioSourceType.YOUTUBE_MUSIC)
+            ?.searchTracksSmart(q, limit = 15)
+            ?.getOrNull()
+            ?.tracks
+            .orEmpty()
+    }
+
+    fun suggestTrackToParty(track: Track) {
+        val state = _uiState.value
+        if (state.role == SyncRole.NONE || !state.isConnected) return
+        if (state.role == SyncRole.HOST || state.allowParticipantControl) {
+            playbackCoordinator.enqueueToEnd(track)
+            _uiState.update { it.copy(statusMessage = "Added \"${track.title}\" to party queue") }
+            return
+        }
+        if (!state.allowGuestQueueSuggestions) {
+            _uiState.update { it.copy(statusMessage = "Host hasn't enabled guest queue suggestions") }
+            return
+        }
+        val requesterName = myDisplayLabel()
+        val requesterHandle = persisted.profile.handle
+        sendRoomEnvelope(
+            SyncEnvelope(
+                type = "QUEUE_SUGGEST",
+                senderId = localSenderId,
+                senderHandle = requesterHandle,
+                hostName = requesterName,
+                pin = state.pairingPin,
+                roomCode = state.roomCode,
+                activeTrack = track,
+                serverNowMs = System.currentTimeMillis()
+            )
+        )
+        _uiState.update {
+            it.copy(statusMessage = "Sent \"${track.title}\" to ${state.hostName.ifBlank { "Host" }} for queue")
+        }
+    }
+
+    fun approveQueueSuggestion(suggestionId: String, playNext: Boolean) {
+        val state = _uiState.value
+        if (state.role != SyncRole.HOST) return
+        val item = state.pendingQueueSuggestions.firstOrNull { it.id == suggestionId } ?: return
+        val tag = item.senderHandle.takeIf { it.isNotBlank() }?.let { "@$it" } ?: item.senderName
+        synchronized(roomStateLock) {
+            queueRequestersMutable[item.track.id] = tag
+        }
+        if (playNext) {
+            playbackCoordinator.playNext(item.track)
+        } else {
+            playbackCoordinator.enqueueToEnd(item.track)
+        }
+        val remaining = state.pendingQueueSuggestions.filterNot { it.id == suggestionId }
+        val reqSnap = synchronized(roomStateLock) { queueRequestersMutable.toMap() }
+        emitTopBanner("Added $tag's pick: ${item.track.title}", isAccent = true)
+        appendFeed(
+            SyncEnvelope(
+                type = "ROOM_NOTICE",
+                senderId = localSenderId,
+                hostName = tag,
+                text = "added \"${item.track.title}\" via $tag",
+                serverNowMs = System.currentTimeMillis()
+            )
+        )
+        _uiState.update {
+            it.copy(
+                pendingQueueSuggestions = remaining,
+                queueRequesters = reqSnap,
+                statusMessage = "Added \"${item.track.title}\" (requested by $tag)"
+            )
+        }
+        hostBroadcastWakeSignal.tryEmit(Unit)
+    }
+
+    fun declineQueueSuggestion(suggestionId: String) {
+        val state = _uiState.value
+        if (state.role != SyncRole.HOST) return
+        val item = state.pendingQueueSuggestions.firstOrNull { it.id == suggestionId } ?: return
+        _uiState.update {
+            it.copy(
+                pendingQueueSuggestions = it.pendingQueueSuggestions.filterNot { s -> s.id == suggestionId },
+                statusMessage = "Declined \"${item.track.title}\""
             )
         }
     }
@@ -446,45 +944,52 @@ class SocialSyncCoordinator @Inject constructor(
                 statusMessage = "Allowed ${req.name} into the party"
             )
         }
-        val p = playbackCoordinator.uiState.value
-        val pin = state.pairingPin
-        val hostLabel = state.hostName
-        val sendWelcomePacket = {
-            sendRoomEnvelope(
-                SyncEnvelope(
-                    type = "WELCOME",
-                    senderId = localSenderId,
-                    senderHandle = persisted.profile.handle,
-                    targetSenderId = req.senderId,
-                    roomCode = state.roomCode,
-                    hostName = hostLabel,
-                    pin = pin,
-                    members = updatedMembers,
-                    memberInfos = roomInfos,
-                    admittedIds = admittedSnapshot,
-                    currentIndex = p.currentIndex.coerceAtLeast(0),
-                    positionMs = p.positionMs,
-                    isPlaying = p.isPlaying,
-                    allowParticipantControl = _uiState.value.allowParticipantControl,
-                    serverNowMs = System.currentTimeMillis(),
-                    accepted = true
-                ),
-                pin = pin
-            )
-        }
-        // Send compact WELCOME immediately (< 500B so MQTT + ntfy both deliver reliably)
-        sendWelcomePacket()
-        sendRoomEnvelope(
-            SyncEnvelope(
-                type = "MEMBERS",
-                senderId = localSenderId,
-                senderHandle = persisted.profile.handle,
-                members = updatedMembers,
-                memberInfos = roomInfos,
-                admittedIds = admittedSnapshot
-            ),
-            pin = pin
-        )
+                    val p = playbackCoordinator.uiState.value
+                    val pin = state.pairingPin
+                    val hostLabel = state.hostName
+                    val tasteSnap = snapshotRoomTasteMap()
+                    val sendWelcomePacket = {
+                        sendRoomEnvelope(
+                            SyncEnvelope(
+                                type = "WELCOME",
+                                senderId = localSenderId,
+                                senderHandle = persisted.profile.handle,
+                                targetSenderId = req.senderId,
+                                roomCode = state.roomCode,
+                                hostName = hostLabel,
+                                pin = pin,
+                                members = updatedMembers,
+                                memberInfos = roomInfos,
+                                admittedIds = admittedSnapshot,
+                                memberTasteMap = tasteSnap,
+                                currentIndex = p.currentIndex.coerceAtLeast(0),
+                                positionMs = p.positionMs,
+                                isPlaying = p.isPlaying,
+                                allowParticipantControl = _uiState.value.allowParticipantControl,
+                                allowGuestQueueSuggestions = _uiState.value.allowGuestQueueSuggestions,
+                                lanPort = lanHostPort,
+                                lanHosts = if (lanHostPort > 0) LanRoomServer.findAllLanIpv4Addresses() else emptyList(),
+                                queueRequesters = synchronized(roomStateLock) { queueRequestersMutable.toMap() },
+                                serverNowMs = System.currentTimeMillis(),
+                                accepted = true
+                            ),
+                            pin = pin
+                        )
+                    }
+                    // Send compact WELCOME immediately (< 500B so MQTT + ntfy both deliver reliably)
+                    sendWelcomePacket()
+                    sendRoomEnvelope(
+                        SyncEnvelope(
+                            type = "MEMBERS",
+                            senderId = localSenderId,
+                            senderHandle = persisted.profile.handle,
+                            members = updatedMembers,
+                            memberInfos = roomInfos,
+                            admittedIds = admittedSnapshot,
+                            memberTasteMap = tasteSnap
+                        ),
+                        pin = pin
+                    )
         if (p.queue.isNotEmpty()) {
             val (windowQueue, windowIdx) = SyncJson.fitQueueWindow(p.queue, p.currentIndex)
             sendRoomEnvelope(
@@ -868,6 +1373,16 @@ class SocialSyncCoordinator @Inject constructor(
                             "Display name updated for @$cleanHandle!"
                         }
                     )
+                    if (myProfile.handle.isNotBlank() &&
+                        (cleanHandle != myProfile.handle || cleanName != myProfile.displayName)
+                    ) {
+                        broadcastHandleRenameToFriends(
+                            oldHandle = myProfile.handle,
+                            newHandle = cleanHandle,
+                            newDisplayName = cleanName,
+                            ownerId = myOwnerId
+                        )
+                    }
                     evaluateInboxConnectionLifecycle(triggerCatchupPoll = true)
                 }
                 is D1ClaimOutcome.Cooldown -> {
@@ -1075,6 +1590,35 @@ class SocialSyncCoordinator @Inject constructor(
         }
     }
 
+    private fun broadcastHandleRenameToFriends(
+        oldHandle: String,
+        newHandle: String,
+        newDisplayName: String,
+        ownerId: String
+    ) {
+        val accepted = synchronized(stateLock) {
+            persisted.friends.filter { it.status == FriendStatus.ACCEPTED }
+        }
+        if (accepted.isEmpty()) return
+        scope.launch {
+            accepted.forEach { friend ->
+                deliverInboxEnvelope(
+                    targetHandle = friend.handle,
+                    envelope = SocialInboxEnvelope(
+                        id = UUID.randomUUID().toString(),
+                        type = "HANDLE_RENAME",
+                        fromHandle = newHandle,
+                        previousHandle = oldHandle,
+                        fromDisplayName = newDisplayName.ifBlank { newHandle },
+                        fromOwnerId = ownerId,
+                        pin = oldHandle,
+                        sentAtMs = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+    }
+
     fun sendFriendRequest(rawTargetHandle: String) {
         val myProfile = persisted.profile
         if (myProfile.handle.isBlank()) {
@@ -1125,6 +1669,7 @@ class SocialSyncCoordinator @Inject constructor(
                 fromHandle = myProfile.handle,
                 fromDisplayName = myProfile.displayName.ifBlank { myProfile.handle },
                 fromOwnerId = myProfile.ownerId,
+                tasteSignatureJson = currentTasteJson(),
                 sentAtMs = System.currentTimeMillis()
             )
             val sent = deliverInboxEnvelope(targetHandle, envelope)
@@ -1184,6 +1729,7 @@ class SocialSyncCoordinator @Inject constructor(
                         fromHandle = me.handle,
                         fromDisplayName = me.displayName.ifBlank { me.handle },
                         fromOwnerId = me.ownerId,
+                        tasteSignatureJson = currentTasteJson(),
                         sentAtMs = System.currentTimeMillis()
                     )
                 )
@@ -1275,6 +1821,7 @@ class SocialSyncCoordinator @Inject constructor(
                     inviteToken = inviteToken,
                     trackTitle = track?.title.orEmpty(),
                     trackArtist = track?.artist.orEmpty(),
+                    tasteSignatureJson = currentTasteJson(),
                     sentAtMs = System.currentTimeMillis()
                 )
             )
@@ -1369,8 +1916,12 @@ class SocialSyncCoordinator @Inject constructor(
         val (initialMembers, initialInfos, initialHandles) = synchronized(roomStateLock) {
             onlineMembers.clear()
             roomMemberMap.clear()
+            roomMemberTasteMap.clear()
             admittedGuestIds.clear()
             confirmedGuestIds.clear()
+            myTasteSignature?.takeIf { it.topArtists.isNotEmpty() }?.let { sig ->
+                roomMemberTasteMap[localSenderId] = sig.copy(ownerHandle = myHandle)
+            }
             roomMemberMap[localSenderId] = RoomMemberInfo(
                 senderId = localSenderId,
                 displayName = hostTitle,
@@ -1621,20 +2172,26 @@ class SocialSyncCoordinator @Inject constructor(
         runCatching { lanDiscoveryManager.stopDiscovery() }
         runCatching { lanServer?.stop() }
         lanServer = null
-        runCatching { lanClientWs?.close(1000, "Party ended") }
+        lanHostPort = 0
+        lanActivePeerCount = 0
+        runCatching { lanClientWs?.close() }
         lanClientWs = null
         lanClientReady = false
+        lanAttemptedEndpoints.clear()
         playbackCoordinator.setGuestControlLocked(false)
         prevRelay?.close()
         onlineRelay = null
         synchronized(roomStateLock) {
             onlineMembers.clear()
             roomMemberMap.clear()
+            roomMemberTasteMap.clear()
             admittedGuestIds.clear()
             confirmedGuestIds.clear()
             invitedTokens.clear()
             invitedHandlesMutable.clear()
+            queueRequestersMutable.clear()
         }
+        recomputeBlendPreviews()
         clockTracker.reset()
         estimatedClockOffsetMs = 0L
         lastHostSignalElapsedMs = 0L
@@ -1651,6 +2208,8 @@ class SocialSyncCoordinator @Inject constructor(
                 role = SyncRole.NONE,
                 isConnected = false,
                 isWaitingApproval = false,
+                allowParticipantControl = false,
+                allowGuestQueueSuggestions = false,
                 roomCode = "",
                 pairingPin = "",
                 hostName = "",
@@ -1659,6 +2218,8 @@ class SocialSyncCoordinator @Inject constructor(
                 inRoomHandles = emptySet(),
                 invitedFriendHandles = emptySet(),
                 pendingJoinRequests = emptyList(),
+                pendingQueueSuggestions = emptyList(),
+                queueRequesters = emptyMap(),
                 feed = emptyList(),
                 estimatedDriftMs = 0L,
                 networkRttMs = 0L,
@@ -1696,9 +2257,15 @@ class SocialSyncCoordinator @Inject constructor(
                 val ackNow = lastAckActionId
                 val ackPending = ackNow.isNotBlank() && ackNow != lastAckBroadcasted
 
-                val (admittedSnapshot, memberInfosSnapshot) = synchronized(roomStateLock) {
-                    admittedGuestIds.toList() to roomMemberMap.values.toList()
+                val (admittedSnapshot, memberInfosSnapshot, reqSnapshot) = synchronized(roomStateLock) {
+                    Triple(
+                        admittedGuestIds.toList(),
+                        roomMemberMap.values.toList(),
+                        queueRequestersMutable.toMap()
+                    )
                 }
+                val allowSuggest = _uiState.value.allowGuestQueueSuggestions
+                val lanIpsNow = if (lanHostPort > 0) LanRoomServer.findAllLanIpv4Addresses() else emptyList()
                 if ((currIds != lastQueueIds || movedOutsideSentWindow) && currIds.isNotEmpty()) {
                     lastQueueIds = currIds
                     lastTrackId = activeTrackId
@@ -1723,6 +2290,10 @@ class SocialSyncCoordinator @Inject constructor(
                             positionMs = livePosMs,
                             isPlaying = livePlaying,
                             allowParticipantControl = allowCtrl,
+                            allowGuestQueueSuggestions = allowSuggest,
+                            lanPort = lanHostPort,
+                            lanHosts = lanIpsNow,
+                            queueRequesters = reqSnapshot,
                             memberInfos = memberInfosSnapshot,
                             admittedIds = admittedSnapshot,
                             ackActionId = ackNow,
@@ -1756,6 +2327,10 @@ class SocialSyncCoordinator @Inject constructor(
                             positionMs = livePosMs,
                             isPlaying = livePlaying,
                             allowParticipantControl = allowCtrl,
+                            allowGuestQueueSuggestions = allowSuggest,
+                            lanPort = lanHostPort,
+                            lanHosts = lanIpsNow,
+                            queueRequesters = reqSnapshot,
                             memberInfos = memberInfosSnapshot,
                             admittedIds = admittedSnapshot,
                             ackActionId = ackNow,
@@ -1788,6 +2363,11 @@ class SocialSyncCoordinator @Inject constructor(
                     val wasAlreadyMember = synchronized(roomStateLock) { guestId in roomMemberMap }
                     val (memberList, roomInfos, inRoomHandlesSnap, admittedSnapshot, invitedSnap) = synchronized(roomStateLock) {
                         admittedGuestIds.add(guestId)
+                        TasteBlendEngine.decodeOrNull(env.senderTasteJson)?.let { gSig ->
+                            if (gSig.topArtists.isNotEmpty()) {
+                                roomMemberTasteMap[guestId] = gSig
+                            }
+                        }
                         putRoomMemberDedupLocked(
                             RoomMemberInfo(
                                 senderId = guestId,
@@ -1799,6 +2379,7 @@ class SocialSyncCoordinator @Inject constructor(
                         val (m, r, h) = syncInRoomStateLocked()
                         SyncRoomSnapshot(m, r, h, admittedGuestIds.toList(), invitedHandlesMutable.toSet())
                     }
+                    recomputeBlendPreviews()
                     if (!wasAlreadyMember) {
                         emitTopBanner(
                             if (hasValidInvite) "$guestName joined via invite" else "$guestName joined the party",
@@ -1821,6 +2402,9 @@ class SocialSyncCoordinator @Inject constructor(
                     }
                     val p = playbackCoordinator.uiState.value
                     val now = System.currentTimeMillis()
+                    val lanIpsNow = if (lanHostPort > 0) LanRoomServer.findAllLanIpv4Addresses() else emptyList()
+                    val reqSnap = synchronized(roomStateLock) { queueRequestersMutable.toMap() }
+                    val tasteSnap = snapshotRoomTasteMap()
                     sendRoomEnvelope(
                         SyncEnvelope(
                             type = "WELCOME",
@@ -1838,6 +2422,11 @@ class SocialSyncCoordinator @Inject constructor(
                             positionMs = p.positionMs,
                             isPlaying = p.isPlaying,
                             allowParticipantControl = state.allowParticipantControl,
+                            allowGuestQueueSuggestions = state.allowGuestQueueSuggestions,
+                            lanPort = lanHostPort,
+                            lanHosts = lanIpsNow,
+                            queueRequesters = reqSnap,
+                            memberTasteMap = tasteSnap,
                             serverNowMs = now,
                             accepted = true
                         ),
@@ -1851,7 +2440,8 @@ class SocialSyncCoordinator @Inject constructor(
                                 senderHandle = persisted.profile.handle,
                                 members = memberList,
                                 memberInfos = roomInfos,
-                                admittedIds = admittedSnapshot
+                                admittedIds = admittedSnapshot,
+                                memberTasteMap = tasteSnap
                             ),
                             pin = pin
                         )
@@ -1989,7 +2579,8 @@ class SocialSyncCoordinator @Inject constructor(
                         senderHandle = persisted.profile.handle,
                         members = memberList,
                         memberInfos = roomInfos,
-                        admittedIds = admittedSnapshot
+                        admittedIds = admittedSnapshot,
+                        memberTasteMap = snapshotRoomTasteMap()
                     ),
                     pin = pin
                 )
@@ -2047,6 +2638,40 @@ class SocialSyncCoordinator @Inject constructor(
                     }
                 }
             }
+            "QUEUE_SUGGEST" -> {
+                val state = _uiState.value
+                if (!state.allowGuestQueueSuggestions) return
+                val guestId = env.senderId.ifBlank { return }
+                val isAdmitted = synchronized(roomStateLock) {
+                    !state.requireEntryApproval || guestId in admittedGuestIds
+                }
+                if (!isAdmitted) return
+                val song = env.activeTrack ?: return
+                val senderName = env.hostName.ifBlank { "Friend" }
+                val senderHandle = SocialHandleHelper.normalizeHandle(env.senderHandle)
+                val itemId = "${guestId}_${song.id}_${env.serverNowMs}"
+                val suggestion = PendingQueueSuggestion(
+                    id = itemId,
+                    track = song,
+                    senderId = guestId,
+                    senderName = senderName,
+                    senderHandle = senderHandle,
+                    requestedAtMs = env.serverNowMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                )
+                val alreadyPending = state.pendingQueueSuggestions.any {
+                    it.track.id == song.id && it.senderId == guestId
+                }
+                if (!alreadyPending) {
+                    val tag = senderHandle.takeIf { it.isNotBlank() }?.let { "@$it" } ?: senderName
+                    emitTopBanner("$tag suggested ${song.title}", isAccent = true)
+                    _uiState.update {
+                        it.copy(
+                            pendingQueueSuggestions = (it.pendingQueueSuggestions + suggestion).takeLast(12),
+                            statusMessage = "$tag suggested \"${song.title}\" — tap Play Next or Add Queue"
+                        )
+                    }
+                }
+            }
             "PING" -> {
                 val isAdmitted = synchronized(roomStateLock) {
                     if (env.senderId.isNotBlank() && env.senderId in admittedGuestIds) {
@@ -2086,7 +2711,7 @@ class SocialSyncCoordinator @Inject constructor(
         if (_uiState.value.role == SyncRole.HOST) {
             lanServer?.broadcast(env)
         } else if (lanClientReady) {
-            lanClientWs?.send(SyncJson.encode(env))
+            lanClientWs?.sendSealed(env)
         }
         relay?.send(SyncJson.encodeSealed(env, targetPin), mirrorReliable = mirrorReliable)
     }
@@ -2105,6 +2730,7 @@ class SocialSyncCoordinator @Inject constructor(
                             name = myName,
                             pin = pin,
                             inviteToken = pendingJoinInviteToken,
+                            senderTasteJson = currentTasteJson(),
                             clientSentMs = System.currentTimeMillis()
                         ),
                         pin = pin
@@ -2160,6 +2786,8 @@ class SocialSyncCoordinator @Inject constructor(
                     isWaitingApproval = false,
                     hostName = hostLabel,
                     allowParticipantControl = env.allowParticipantControl,
+                    allowGuestQueueSuggestions = env.allowGuestQueueSuggestions,
+                    queueRequesters = env.queueRequesters,
                     roomCode = "PIN $pin",
                     members = memberList,
                     roomMembers = roomInfos,
@@ -2168,6 +2796,7 @@ class SocialSyncCoordinator @Inject constructor(
                     statusMessage = "Synced online with $hostLabel"
                 )
             }
+            tryDirectLanUpgradeFromHost(env.lanHosts, env.lanPort, myName, pin)
             emitTopBanner("Connected to $hostLabel's room", isAccent = true)
             if (env.queue.isEmpty() && playbackCoordinator.uiState.value.queue.isEmpty()) {
                 sendRoomEnvelope(
@@ -2222,6 +2851,8 @@ class SocialSyncCoordinator @Inject constructor(
                         isWaitingApproval = false,
                         hostName = hostLabel,
                         allowParticipantControl = env.allowParticipantControl,
+                        allowGuestQueueSuggestions = env.allowGuestQueueSuggestions,
+                        queueRequesters = env.queueRequesters,
                         roomCode = "PIN $pin",
                         members = memberList,
                         roomMembers = roomInfos,
@@ -2231,6 +2862,7 @@ class SocialSyncCoordinator @Inject constructor(
                     )
                 }
                 emitTopBanner("Joined $hostLabel's room", isAccent = true)
+                tryDirectLanUpgradeFromHost(env.lanHosts, env.lanPort, myName, pin)
                 applyRemoteOnlineSynced(env, includeQueue = env.queue.isNotEmpty())
                 startGuestControlObserverIfNeeded()
                 syncLockStateToPlayer()
@@ -2243,10 +2875,15 @@ class SocialSyncCoordinator @Inject constructor(
                 _uiState.update {
                     it.copy(
                         allowParticipantControl = env.allowParticipantControl,
-                        statusMessage = if (env.allowParticipantControl) {
-                            "Host enabled shared music control"
-                        } else {
-                            "Host switched to Host-only control"
+                        allowGuestQueueSuggestions = env.allowGuestQueueSuggestions,
+                        statusMessage = when {
+                            env.allowParticipantControl != prevAllow && env.allowParticipantControl ->
+                                "Host enabled shared music control"
+                            env.allowParticipantControl != prevAllow ->
+                                "Host switched to Host-only control"
+                            env.allowGuestQueueSuggestions ->
+                                "You can now suggest songs to the queue"
+                            else -> "Guest queue suggestions turned off"
                         }
                     )
                 }
@@ -2270,11 +2907,14 @@ class SocialSyncCoordinator @Inject constructor(
                 _uiState.update { curr ->
                     curr.copy(
                         allowParticipantControl = env.allowParticipantControl,
+                        allowGuestQueueSuggestions = env.allowGuestQueueSuggestions,
+                        queueRequesters = if (env.queueRequesters.isNotEmpty()) env.queueRequesters else curr.queueRequesters,
                         members = guestUpdate?.first ?: curr.members,
                         roomMembers = guestUpdate?.second ?: curr.roomMembers,
                         inRoomHandles = guestUpdate?.third ?: curr.inRoomHandles
                     )
                 }
+                tryDirectLanUpgradeFromHost(env.lanHosts, env.lanPort, myName, pin)
                 syncLockStateToPlayer()
                 applyRemoteOnlineSynced(env, includeQueue = true)
             }
@@ -2285,11 +2925,14 @@ class SocialSyncCoordinator @Inject constructor(
                 _uiState.update { curr ->
                     curr.copy(
                         allowParticipantControl = env.allowParticipantControl,
+                        allowGuestQueueSuggestions = env.allowGuestQueueSuggestions,
+                        queueRequesters = if (env.queueRequesters.isNotEmpty()) env.queueRequesters else curr.queueRequesters,
                         members = guestUpdate?.first ?: curr.members,
                         roomMembers = guestUpdate?.second ?: curr.roomMembers,
                         inRoomHandles = guestUpdate?.third ?: curr.inRoomHandles
                     )
                 }
+                tryDirectLanUpgradeFromHost(env.lanHosts, env.lanPort, myName, pin)
                 syncLockStateToPlayer()
                 applyRemoteOnlineSynced(env, includeQueue = false)
             }
@@ -2799,15 +3442,29 @@ class SocialSyncCoordinator @Inject constructor(
             return
         }
 
+        val prevHandleForRename = if (env.type == "HANDLE_RENAME") {
+            SocialHandleHelper.normalizeHandle(env.previousHandle.ifBlank { env.pin })
+        } else {
+            ""
+        }
         val envId = env.id.ifBlank { "${env.type}_${fromHandle}_${env.sentAtMs}" }
         var shouldNotifyRequest: IncomingFriendRequest? = null
         var shouldNotifyAccept: Pair<String, String>? = null
         var shouldNotifyInvite: IncomingPartyInvite? = null
+        var renameNoticeText: String? = null
 
         synchronized(stateLock) {
             if (envId in persisted.processedEnvelopeIds) return
-            // Pin peer public key on first contact (TOFU) so attackers cannot spoof friend actions
-            val pinnedKey = persisted.friends.firstOrNull { it.handle == fromHandle }?.publicKeyB64.orEmpty()
+            // Pin peer public key on first contact (TOFU) so attackers cannot spoof friend actions or renames
+            val existingFriend = if (env.type == "HANDLE_RENAME") {
+                persisted.friends.firstOrNull {
+                    (prevHandleForRename.isNotBlank() && it.handle == prevHandleForRename) ||
+                        (it.publicKeyB64.isNotBlank() && it.publicKeyB64 == env.senderPubKeyB64)
+                }
+            } else {
+                persisted.friends.firstOrNull { it.handle == fromHandle }
+            }
+            val pinnedKey = existingFriend?.publicKeyB64.orEmpty()
             if (pinnedKey.isNotBlank() && pinnedKey != env.senderPubKeyB64) {
                 Timber.w("Rejected inbox envelope from @$fromHandle due to key mismatch")
                 return
@@ -2816,6 +3473,29 @@ class SocialSyncCoordinator @Inject constructor(
             persisted = persisted.copy(processedEnvelopeIds = seen)
 
             when (env.type) {
+                "HANDLE_RENAME" -> {
+                    if (existingFriend != null && pinnedKey.isNotBlank() && pinnedKey == env.senderPubKeyB64) {
+                        val oldHandle = existingFriend.handle
+                        val newDisplay = env.fromDisplayName.ifBlank { existingFriend.displayName }.ifBlank { fromHandle }
+                        val updatedFriends = persisted.friends
+                            .filterNot { it.handle == oldHandle || it.handle == fromHandle } +
+                            existingFriend.copy(handle = fromHandle, displayName = newDisplay)
+                        val updatedInvites = persisted.incomingInvites.map { inv ->
+                            if (inv.hostHandle == oldHandle) inv.copy(hostHandle = fromHandle, hostDisplayName = newDisplay) else inv
+                        }
+                        val updatedReqs = persisted.incomingRequests.map { r ->
+                            if (r.fromHandle == oldHandle) r.copy(fromHandle = fromHandle, fromDisplayName = newDisplay) else r
+                        }
+                        persisted = persisted.copy(
+                            friends = updatedFriends.sortedByDescending { it.addedAtMs },
+                            incomingInvites = updatedInvites,
+                            incomingRequests = updatedReqs
+                        )
+                        if (oldHandle != fromHandle) {
+                            renameNoticeText = "@$oldHandle changed username to @$fromHandle"
+                        }
+                    }
+                }
                 "FRIEND_REQUEST" -> {
                     val alreadyFriend = persisted.friends.any {
                         it.handle == fromHandle && it.status == FriendStatus.ACCEPTED
@@ -2834,18 +3514,32 @@ class SocialSyncCoordinator @Inject constructor(
                 }
                 "FRIEND_ACCEPT" -> {
                     val friendName = env.fromDisplayName.ifBlank { "@$fromHandle" }
+                    val prevTaste = persisted.friends.firstOrNull { it.handle == fromHandle }?.tasteSignatureJson.orEmpty()
                     val updatedFriends = persisted.friends.filterNot { it.handle == fromHandle } + FriendRecord(
                         handle = fromHandle,
                         displayName = friendName,
                         status = FriendStatus.ACCEPTED,
                         addedAtMs = System.currentTimeMillis(),
-                        publicKeyB64 = env.senderPubKeyB64
+                        publicKeyB64 = env.senderPubKeyB64,
+                        tasteSignatureJson = env.tasteSignatureJson.ifBlank { prevTaste }
                     )
                     persisted = persisted.copy(
                         friends = updatedFriends.sortedByDescending { it.addedAtMs },
                         incomingRequests = persisted.incomingRequests.filterNot { it.fromHandle == fromHandle }
                     )
                     if (notifyUser) shouldNotifyAccept = fromHandle to friendName
+                }
+                "TASTE_SHARE" -> {
+                    if (env.tasteSignatureJson.isNotBlank()) {
+                        val updatedFriends = persisted.friends.map { f ->
+                            if (f.handle == fromHandle && f.status == FriendStatus.ACCEPTED) {
+                                f.copy(tasteSignatureJson = env.tasteSignatureJson)
+                            } else {
+                                f
+                            }
+                        }
+                        persisted = persisted.copy(friends = updatedFriends)
+                    }
                 }
                 "FRIEND_REMOVE" -> {
                     persisted = persisted.copy(
@@ -2874,7 +3568,8 @@ class SocialSyncCoordinator @Inject constructor(
                                     publicKeyB64 = f.publicKeyB64.ifBlank { env.senderPubKeyB64 },
                                     activePartyPin = env.pin,
                                     activeTrackTitle = env.trackTitle,
-                                    activeInviteAtMs = inv.receivedAtMs
+                                    activeInviteAtMs = inv.receivedAtMs,
+                                    tasteSignatureJson = env.tasteSignatureJson.ifBlank { f.tasteSignatureJson }
                                 )
                             } else {
                                 f
@@ -2891,7 +3586,7 @@ class SocialSyncCoordinator @Inject constructor(
             savePersistedLocked()
         }
 
-        publishSocialCollections()
+        publishSocialCollections(status = renameNoticeText)
         if (persisted.profile.notificationsEnabled) {
             shouldNotifyRequest?.let(notificationManager::showFriendRequestNotification)
             shouldNotifyAccept?.let { (h, name) -> notificationManager.showFriendAcceptedNotification(h, name) }
@@ -2910,6 +3605,7 @@ class SocialSyncCoordinator @Inject constructor(
                 statusMessage = status ?: state.statusMessage
             )
         }
+        recomputeBlendPreviews()
     }
 
     private fun loadOrCreatePersistedState(): SocialPersistedState {
@@ -2965,7 +3661,17 @@ class SocialSyncCoordinator @Inject constructor(
         myName: String
     ): GuestMemberSnapshot {
         val (m, r, h, invited) = synchronized(roomStateLock) {
-            if (env.memberInfos.isNotEmpty()) {
+            if (env.memberTasteMap.isNotEmpty()) {
+                env.memberTasteMap.forEach { (id, jsonStr) ->
+                    TasteBlendEngine.decodeOrNull(jsonStr)?.let { sig ->
+                        if (sig.topArtists.isNotEmpty()) roomMemberTasteMap[id] = sig
+                    }
+                }
+            }
+            myTasteSignature?.takeIf { it.topArtists.isNotEmpty() }?.let { sig ->
+                roomMemberTasteMap[localSenderId] = sig.copy(ownerHandle = persisted.profile.handle)
+            }
+            val snapTuple = if (env.memberInfos.isNotEmpty()) {
                 syncInRoomStateLocked(env.memberInfos)
             } else {
                 onlineMembers.clear()
@@ -2978,8 +3684,10 @@ class SocialSyncCoordinator @Inject constructor(
                     isHost = true
                 )
                 syncInRoomStateLocked()
-            }.let { (mm, rr, hh) -> GuestMemberSnapshot(mm, rr, hh, invitedHandlesMutable.toSet()) }
+            }
+            snapTuple.let { (mm, rr, hh) -> GuestMemberSnapshot(mm, rr, hh, invitedHandlesMutable.toSet()) }
         }
+        recomputeBlendPreviews()
         return GuestMemberSnapshot(m, r, h, invited)
     }
 
@@ -3022,6 +3730,11 @@ class SocialSyncCoordinator @Inject constructor(
                     positionMs = p.positionMs,
                     isPlaying = p.isPlaying,
                     allowParticipantControl = _uiState.value.allowParticipantControl,
+                    allowGuestQueueSuggestions = _uiState.value.allowGuestQueueSuggestions,
+                    queueRequesters = synchronized(roomStateLock) { queueRequestersMutable.toMap() },
+                    memberTasteMap = snapshotRoomTasteMap(),
+                    lanPort = lanHostPort,
+                    lanHosts = if (lanHostPort > 0) LanRoomServer.findAllLanIpv4Addresses() else emptyList(),
                     serverNowMs = System.currentTimeMillis(),
                     accepted = true
                 )
@@ -3034,10 +3747,23 @@ class SocialSyncCoordinator @Inject constructor(
             onMembersChanged = {},
             onClientControl = { env ->
                 handleOnlineHostEnvelope(env, hostTitle, cleanPin)
+            },
+            onActiveLanPeersChanged = { count ->
+                lanActivePeerCount = count
+                _uiState.update { curr ->
+                    curr.copy(
+                        transportMode = if (count > 0) {
+                            "Wi-Fi Direct"
+                        } else {
+                            onlineRelay?.currentTransportLabel().orEmpty().ifBlank { "Cloud Relay" }
+                        }
+                    )
+                }
             }
         )
         lanServer = server
         val port = runCatching { server.start(preferredPort = 0) }.getOrDefault(0)
+        lanHostPort = port
         if (port > 0) {
             lanDiscoveryManager.registerHost("SONGLY_${lanServicePinTag(cleanPin)}", port)
         }
@@ -3049,79 +3775,90 @@ class SocialSyncCoordinator @Inject constructor(
         lanDiscoveryJob?.cancel()
         lanDiscoveryJob = scope.launch {
             lanDiscoveryManager.devices.collect { devices ->
-                if (lanClientWs != null || _uiState.value.role != SyncRole.GUEST) return@collect
+                if (lanClientReady || lanClientWs != null || _uiState.value.role != SyncRole.GUEST) return@collect
                 val match = devices.firstOrNull { it.serviceName.startsWith(targetPrefix) } ?: return@collect
-                connectLanGuestSocket(match, myName, cleanPin)
+                connectLanGuestSocket(match.hostAddress, match.port, myName, cleanPin)
             }
         }
     }
 
-    private fun connectLanGuestSocket(device: DiscoveredLanDevice, myName: String, cleanPin: String) {
-        val req = Request.Builder()
-            .url("ws://${device.hostAddress}:${device.port}")
-            .build()
-        lanClientWs = okHttpClient.newWebSocket(
-            req,
-            object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    webSocket.send(
-                        SyncJson.encode(
-                            SyncEnvelope(
-                                type = "JOIN",
-                                senderId = localSenderId,
-                                senderHandle = persisted.profile.handle,
-                                name = myName,
-                                pin = cleanPin,
-                                inviteToken = pendingJoinInviteToken,
-                                clientSentMs = System.currentTimeMillis()
-                            )
-                        )
-                    )
-                }
+    private fun tryDirectLanUpgradeFromHost(
+        hostLanIps: List<String>,
+        hostLanPort: Int,
+        myName: String,
+        cleanPin: String
+    ) {
+        if (lanClientReady || lanClientWs != null || _uiState.value.role != SyncRole.GUEST) return
+        if (hostLanPort !in 1..65_535) return
 
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    val env = SyncJson.decodeOrNull(text) ?: return
-                    if (env.type == "WELCOME" && env.accepted) {
-                        lanClientReady = true
-                        _uiState.update { it.copy(transportMode = "Wi-Fi Direct") }
-                        lanPingJob?.cancel()
-                        lanPingJob = scope.launch {
-                            while (isActive && lanClientReady && _uiState.value.role == SyncRole.GUEST) {
-                                webSocket.send(
-                                    SyncJson.encode(
-                                        SyncEnvelope(
-                                            type = "PING",
-                                            senderId = localSenderId,
-                                            clientSentMs = System.currentTimeMillis()
-                                        )
-                                    )
+        val candidates = LinkedHashSet<String>()
+        hostLanIps.filter { LanWebSocketClient.isPrivateLanIpv4(it) }.forEach { candidates.add(it) }
+        LanWebSocketClient.localGatewayProbeIps(context).forEach { candidates.add(it) }
+
+        val targetIp = candidates.firstOrNull { ip ->
+            "${ip}:${hostLanPort}" !in lanAttemptedEndpoints
+        } ?: return
+        connectLanGuestSocket(targetIp, hostLanPort, myName, cleanPin)
+    }
+
+    private fun connectLanGuestSocket(hostIp: String, port: Int, myName: String, cleanPin: String) {
+        if (lanClientReady || lanClientWs != null) return
+        val key = "$hostIp:$port"
+        if (!lanAttemptedEndpoints.add(key)) return
+
+        val client = LanWebSocketClient(
+            hostIp = hostIp,
+            port = port,
+            pin = cleanPin,
+            scope = scope,
+            onOpen = { sockClient ->
+                sockClient.sendSealed(
+                    SyncEnvelope(
+                        type = "JOIN",
+                        senderId = localSenderId,
+                        senderHandle = persisted.profile.handle,
+                        name = myName,
+                        pin = cleanPin,
+                        inviteToken = pendingJoinInviteToken,
+                        senderTasteJson = currentTasteJson(),
+                        clientSentMs = System.currentTimeMillis()
+                    )
+                )
+            },
+            onMessage = { raw ->
+                val env = SyncJson.decodeSealedOrNull(raw, cleanPin)
+                    ?: SyncJson.decodeOrNull(raw)
+                    ?: return@LanWebSocketClient
+                if (env.type == "WELCOME" && env.accepted) {
+                    lanClientReady = true
+                    _uiState.update { it.copy(transportMode = "Wi-Fi Direct") }
+                    lanPingJob?.cancel()
+                    lanPingJob = scope.launch {
+                        while (isActive && lanClientReady && _uiState.value.role == SyncRole.GUEST) {
+                            lanClientWs?.sendSealed(
+                                SyncEnvelope(
+                                    type = "PING",
+                                    senderId = localSenderId,
+                                    clientSentMs = System.currentTimeMillis()
                                 )
-                                delay(1_500L)
-                            }
+                            )
+                            delay(1_500L)
                         }
                     }
-                    handleOnlineGuestEnvelope(env, myName, cleanPin)
                 }
-
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    lanClientReady = false
-                    lanPingJob?.cancel()
-                    lanClientWs = null
-                    _uiState.update { curr ->
-                        curr.copy(transportMode = onlineRelay?.currentTransportLabel().orEmpty())
-                    }
-                }
-
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    lanClientReady = false
-                    lanPingJob?.cancel()
-                    lanClientWs = null
-                    _uiState.update { curr ->
-                        curr.copy(transportMode = onlineRelay?.currentTransportLabel().orEmpty())
-                    }
+                handleOnlineGuestEnvelope(env, myName, cleanPin)
+            },
+            onClosedOrFailed = {
+                lanClientReady = false
+                lanPingJob?.cancel()
+                lanClientWs = null
+                _uiState.update { curr ->
+                    curr.copy(transportMode = onlineRelay?.currentTransportLabel().orEmpty())
                 }
             }
         )
+        lanClientWs = client
+        client.connect()
     }
 
     private fun cloudflareHttpRelayBase(): String? {

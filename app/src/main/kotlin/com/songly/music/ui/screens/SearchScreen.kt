@@ -56,6 +56,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -63,10 +64,13 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.songly.music.core.model.ArtistSearchMatch
 import com.songly.music.core.model.DownloadEntry
 import com.songly.music.core.model.Track
+import com.songly.music.core.ui.components.ArtworkCover
 import com.songly.music.core.ui.components.TrackListRow
 import com.songly.music.core.ui.glass.songlyGlass
 import com.songly.music.ui.viewmodel.SearchFilter
@@ -94,8 +98,10 @@ fun SearchScreen(
     onSubmitSearch: (String) -> Unit = onQueryChange,
     onClearRecent: () -> Unit = {},
     onFilterSelect: (SearchFilter) -> Unit,
+    onOpenArtist: (String, String) -> Unit = { _, _ -> },
     onPlayRadio: (Track) -> Unit,
     onPlayNext: (Track) -> Unit,
+    onToggleLike: (Track) -> Unit = {},
     onAddToPlaylist: (Track) -> Unit,
     onDownloadTrack: (Track) -> Unit,
     onRemoveDownload: (String) -> Unit
@@ -413,6 +419,12 @@ fun SearchScreen(
                                     onPlayRadio(track)
                                 },
                                 onPlayNext = { onPlayNext(track) },
+                                onToggleLike = { onToggleLike(track) },
+                                onViewArtist = {
+                                    focusManager.clearFocus()
+                                    val primary = track.artist.split(",", "&", "feat.", "ft.", ignoreCase = true).first().trim()
+                                    if (primary.isNotBlank()) onOpenArtist(primary, "")
+                                },
                                 onAddToPlaylist = { onAddToPlaylist(track) },
                                 downloadEntry = downloads[track.id],
                                 onDownloadClick = { onDownloadTrack(track) },
@@ -440,6 +452,67 @@ fun SearchScreen(
                             bottom = bottomPadding.calculateBottomPadding() + 24.dp
                         )
                     ) {
+                        if (uiState.artists.isNotEmpty()) {
+                            item(key = "artists_strip_header") {
+                                Text(
+                                    text = "ARTISTS",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 1.0.sp
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+                                )
+                            }
+                            item(key = "artists_strip_row") {
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    items(uiState.artists, key = { it.browseId.ifBlank { it.name } }) { artist: ArtistSearchMatch ->
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            modifier = Modifier
+                                                .width(88.dp)
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .clickable {
+                                                    focusManager.clearFocus()
+                                                    onOpenArtist(artist.name, artist.browseId)
+                                                }
+                                                .padding(vertical = 4.dp)
+                                        ) {
+                                            ArtworkCover(
+                                                artworkUrl = artist.artworkUrl,
+                                                contentDescription = artist.name,
+                                                modifier = Modifier
+                                                    .size(72.dp)
+                                                    .clip(CircleShape),
+                                                cornerRadius = 36.dp
+                                            )
+                                            Spacer(Modifier.height(6.dp))
+                                            Text(
+                                                text = artist.name,
+                                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                textAlign = TextAlign.Center
+                                            )
+                                            if (artist.subtitle.isNotBlank()) {
+                                                Text(
+                                                    text = artist.subtitle,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    textAlign = TextAlign.Center
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.height(6.dp))
+                            }
+                        }
                         item(key = "best_match_header") {
                             Text(
                                 text = "TOP RESULT",
@@ -472,6 +545,12 @@ fun SearchScreen(
                                     onPlayRadio(track)
                                 },
                                 onPlayNext = { onPlayNext(track) },
+                                onToggleLike = { onToggleLike(track) },
+                                onViewArtist = {
+                                    focusManager.clearFocus()
+                                    val primary = track.artist.split(",", "&", "feat.", "ft.", ignoreCase = true).first().trim()
+                                    if (primary.isNotBlank()) onOpenArtist(primary, "")
+                                },
                                 onAddToPlaylist = { onAddToPlaylist(track) },
                                 downloadEntry = downloads[track.id],
                                 onDownloadClick = { onDownloadTrack(track) },

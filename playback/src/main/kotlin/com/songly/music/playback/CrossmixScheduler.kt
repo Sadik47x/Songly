@@ -176,6 +176,11 @@ class CrossmixScheduler(
             activeSegmentStartMs = currentPos
         }
 
+        if (p.repeatMode == Player.REPEAT_MODE_ONE) {
+            if (isStandbyPreparingOrArmed) resetStandbyAndFilters()
+            return -1L
+        }
+
         val nextIdx = p.nextMediaItemIndex
         val currIdx = p.currentMediaItemIndex
         if (nextIdx == C.INDEX_UNSET || nextIdx == currIdx) {

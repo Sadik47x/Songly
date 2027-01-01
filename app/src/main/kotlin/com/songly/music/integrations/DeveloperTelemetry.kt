@@ -81,9 +81,9 @@ class DeveloperTelemetry @Inject constructor(
         remoteConfigManager.config.value.telemetryUrl.trim()
             .ifBlank { BuildConfig.TELEMETRY_ENDPOINT.trim() }
 
-    private fun utcToday(): String =
+    private fun istToday(): String =
         SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
+            timeZone = TimeZone.getTimeZone("Asia/Kolkata")
         }.format(Date())
 
     private fun observePlaybackStats() {
@@ -157,7 +157,7 @@ class DeveloperTelemetry @Inject constructor(
         addLaunch: Int = 0
     ) {
         synchronized(counterLock) {
-            val today = utcToday()
+            val today = istToday()
             rollDayLocked(today)
             val playedSec = localPrefs.getLong("played_seconds", 0L) + addPlayedSec
             val partySec = localPrefs.getLong("party_seconds", 0L) + addPartySec
@@ -188,7 +188,7 @@ class DeveloperTelemetry @Inject constructor(
 
         val now = System.currentTimeMillis()
         val snapshot = synchronized(counterLock) {
-            val today = utcToday()
+            val today = istToday()
             rollDayLocked(today)
             val playedMin = (localPrefs.getLong("played_seconds", 0L) / 60L).toInt()
             val partyMin = (localPrefs.getLong("party_seconds", 0L) / 60L).toInt()
